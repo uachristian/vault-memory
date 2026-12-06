@@ -32,10 +32,9 @@ Start from the skeleton, or use an existing vault that follows the same layout:
 cp -R vault-memory/vault-skeleton "$HOME/Documents/Obsidian Vault"
 ```
 
-The skeleton files carry placeholder `created:`/`updated:` dates
-(`2026-01-01T00:00:00+00:00`). On first install, restamp both fields in every
-copied `.md` file to the current time so recency ranking starts from your
-install date.
+The skeleton files carry placeholder `created:`/`updated:` dates. Set real
+creation dates on new notes and verification dates only when you have evidence.
+Bulk changes to `updated` do not boost default ranking.
 
 The vault **must** contain `AGENTS.md`; capture refuses to write without it.
 
@@ -48,7 +47,8 @@ Canonical layout (vault-relative):
 | `10-RAW/inbox/` | readable; direct-write capture lane |
 | `private/` | **the restricted lane**: sealed for every profile unless listed in `private_profiles` (read-only even then) |
 | `99-ARCHIVE/`, `.obsidian/` | always denied |
-| `00-SYSTEM/`, `30-OUTPUT/`, `90-LAB/` | not in the default allow list |
+| `00-SYSTEM/generated/` | readable snapshots subject to the private-content fence; generator-owned, never a capture lane |
+| Other `00-SYSTEM/` content, `30-OUTPUT/`, `90-LAB/` | not in the default allow list |
 
 Lane matching is case-insensitive, so `Private/` and `PRIVATE/` are the same
 sealed lane on case-insensitive filesystems.
@@ -65,12 +65,18 @@ plugins:
   obsidian_vault:
     vault_path: ~/Documents/Obsidian Vault   # or set OBSIDIAN_VAULT_PATH in .env
     capture_gate: shadow          # off | shadow (log only) | enforce
+    read_only: false              # true omits capture and blocks capture workers
+    writable_profiles: []        # nonempty list restricts writes to those profiles
+    ranking_mode: v1             # or legacy for edit-date ranking
     recency_weight: 1.0           # 0 = pure BM25, max 2
+    generated_paths: []          # additional read-only generator lanes
+    # legal_hold_path: holds.json  # optional; relative to this profile home
+    # legal_hold_fallback_paths: [20-WIKI/restricted/]
     refresh_seconds: 600          # background index refresh interval
     max_prefetch_results: 6       # snippets injected per turn
     max_related_notes: 4          # links/backlinks per search result
     # Lanes (vault-relative; trailing "/" = folder). Defaults shown.
-    allow_paths: [AGENTS.md, SCHEMA.md, 00-INDEX.md, 20-WIKI/, 10-RAW/inbox/]
+    allow_paths: [AGENTS.md, SCHEMA.md, 00-INDEX.md, 20-WIKI/, 10-RAW/inbox/, 00-SYSTEM/generated/]
     deny_paths: []                # added to the built-in .obsidian/ and 99-ARCHIVE/
     private_paths: [private/]     # sealed unless the profile is listed below
     private_profiles: []          # e.g. [personal] — read access only
@@ -84,6 +90,7 @@ plugins:
       system: 20-WIKI/systems
       integration: 20-WIKI/integrations
       project: 20-WIKI/projects
+      incident: 20-WIKI/incidents
       vendor: 20-WIKI/vendors
       customer: 20-WIKI/customers
       inbox: 10-RAW/inbox
@@ -93,8 +100,31 @@ plugins:
 
 Settings resolve in this order (later wins): built-in defaults, then
 `plugins.obsidian_vault` in the profile's `config.yaml`, then
-`$HERMES_HOME/obsidian_vault.json`. The JSON file takes the same keys and is
-what `save_config` writes.
+`$HERMES_HOME/obsidian_vault.json`. The JSON file takes the same keys.
+`save_config` refuses to overwrite an unreadable or malformed JSON file.
+Duplicate mapping keys within any one policy file are invalid.
+
+`read_only` defaults to `false` for all profiles, including specialists. Set it
+explicitly to `true` to disable capture, or restrict writes to a nonempty
+`writable_profiles` list (for example, `writable_profiles: [default]` makes
+all other profiles read-only). `read_only` must be a JSON/YAML boolean, not a
+quoted string or number. A read-only profile can still search and read its
+allowed lanes. Add extra `generated_paths` to `allow_paths` if they should be
+readable; this does not make them writable. The built-in
+`00-SYSTEM/generated/` fence cannot be removed.
+
+After changing `vault_path`, reinitialize the profile. Search and prefetch do
+not reuse an index from a different vault or one without a recorded vault root;
+they wait for a clean rebuild.
+
+To enable a legal hold, point `legal_hold_path` at a JSON file, e.g.
+`{"paths": ["20-WIKI/restricted/", "10-RAW/inbox/example.md"]}`. Use
+vault-relative paths. Held paths cannot be capture destinations or connectors
+and are hidden from read-only profiles. If the configured file is missing,
+unreadable, invalid, or a dangling symlink, the plugin uses the nonempty
+`legal_hold_fallback_paths` list. Without a valid fallback it refuses all
+capture and withholds reads/searches for read-only profiles. No file is required
+when `legal_hold_path` is unset.
 
 Vault path resolution when `vault_path` is unset: `OBSIDIAN_VAULT_PATH`
 environment variable, then the profile `.env`, then the installation-root

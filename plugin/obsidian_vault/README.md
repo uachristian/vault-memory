@@ -16,11 +16,11 @@ Capture rules: [`../../docs/capture-policy.md`](../../docs/capture-policy.md).
 
 ## Retrieval
 
-- BM25 over title (x5), aliases (x3), tags (x2) and body, then a rank multiplier:
-  recency half-life (30 days, from `updated`/`created`), a boost for living
-  `current-state` hubs (tag `current-state` or filename `*-current-state.md`),
-  and a 0.35x penalty for `status: superseded|archived|retired` or a
-  `superseded-by:` frontmatter key. `recency_weight: 0` restores pure BM25.
+- Schema v4 stores `note_truth` alongside FTS5. `ranking_mode: v1` adjusts
+  BM25 with `valid-as-of` or `created`, not `updated`, and prioritizes
+  relevant current hubs. Search distinguishes current, stale, unknown and
+  historical evidence. Use `ranking_mode: legacy` for edit-date scoring or
+  `recency_weight: 0` for pure BM25.
 - Applied `_drafts` snapshots collapse into the published note they were
   promoted to, so search does not return duplicates.
 - Wikilinks/backlinks are resolved from the index only (never source I/O).
@@ -41,6 +41,16 @@ Capture rules: [`../../docs/capture-policy.md`](../../docs/capture-policy.md).
 
 ## Capture safety
 
+- `read_only` defaults to `false`, including for specialist profiles. Set it
+  to `true` to omit capture and block capture workers, or set a nonempty
+  `writable_profiles` list (`writable_profiles: [default]` makes all other
+  profiles read-only). Malformed policy fails closed. Generated lanes cannot be
+  written through capture, and private generated pages are withheld from unauthorized reads,
+  search results and links. Optional legal holds restrict capture and hide
+  held paths from read-only profiles.
+- `hub-update` stages a structured, hash-bound manual proposal under the
+  hub's `_drafts/` directory. `record`, `decision`, and `incident` use
+  date-first filenames.
 - Secret-shaped values in any capture field are rejected.
 - Existing notes are never modified: every update becomes a new `_drafts/`
   proposal (the "draft lane" for locked/published notes).

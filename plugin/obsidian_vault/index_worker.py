@@ -65,7 +65,7 @@ def _load_private_payload(path: Path) -> dict:
     return payload
 
 
-def _load_provider(plugin_path: Path, payload: dict):
+def _load_provider(plugin_path: Path, payload: dict, *, capture_authority: bool):
     _install_import_stubs_if_needed()
     spec = importlib.util.spec_from_file_location("obsidian_vault_bounded_index_worker", plugin_path)
     if spec is None or spec.loader is None:
@@ -74,28 +74,62 @@ def _load_provider(plugin_path: Path, payload: dict):
     spec.loader.exec_module(module)
     provider = module.ObsidianVaultMemoryProvider()
     provider._vault = Path(payload["vault_path"])
-    provider._profile = payload["profile"]
-    if payload.get("hermes_home"):
-        provider._hermes_home = Path(payload["hermes_home"])
+    provider._profile = str(payload.get("profile") or "default")
+    raw_home = payload.get("hermes_home")
+    if capture_authority and (not isinstance(raw_home, str) or not Path(raw_home).is_absolute()):
+        raise ValueError("Capture worker requires an absolute profile home")
+    if raw_home:
+        provider._hermes_home = Path(raw_home)
+        home_profile = module._profile_name_from_home(provider._hermes_home)
+        if home_profile != "default" and provider._profile != home_profile:
+            raise ValueError("Vault worker profile does not match its profile home")
     if payload.get("index_path"):
         provider._index_path = Path(payload["index_path"])
-    # The parent forwards its fully-resolved policy. Private grants are already
-    # folded into allow/deny, so the worker never re-derives profile access.
-    provider._config = {
-        "allow_paths": payload["allow_paths"],
-        "deny_paths": payload["deny_paths"],
-        "private_paths": [],
-    }
-    for key in ("wiki_root", "category_paths", "direct_write_paths", "trusted_promotion_paths"):
-        if key in payload:
-            provider._config[key] = payload[key]
+
+    # Disk settings control real profile calls. Retain resolved in-process
+    # settings for standalone callers without a profile config on disk.
+    try:
+        disk = provider._load_config() if raw_home else {}
+    except module.ConfigPolicyError as exc:
+        raise ValueError(f"Vault policy is invalid; worker refused: {exc}") from None
+    if disk or payload.get("config_from_disk") is True:
+        provider._config = disk
+        vault_value = disk.get("vault_path")
+        expected_vault = Path(vault_value).expanduser() if vault_value else module._default_vault_path(provider._hermes_home)
+        if expected_vault is None or expected_vault.resolve() != provider._vault.resolve():
+            raise ValueError("Configured vault changed; reinitialize the profile")
+    else:
+        provider._config = {
+            key: payload[key] for key in (
+                "allow_paths", "deny_paths", "private_paths", "generated_paths",
+                "legal_hold_path", "legal_hold_fallback_paths", "wiki_root", "category_paths",
+                "direct_write_paths", "trusted_promotion_paths",
+            ) if key in payload
+        }
+        if payload.get("private_access") is True:
+            provider._config["private_profiles"] = [provider._profile]
+    # A stale or hand-built payload must never relax the disk's write gate.
+    if payload.get("read_only", False) is not False:
+        provider._config["read_only"] = True
+    if capture_authority:
+        provider._assert_writable()
+    if payload.get("config_from_disk") is True:
+        # Do not widen a running session's lane grants if its settings changed
+        # or were removed between dispatch and worker startup.
+        resolved = provider._policy_payload()
+        for key in ("allow_paths", "deny_paths", "private_paths", "private_access", "generated_paths",
+                    "legal_hold_path", "legal_hold_fallback_paths", "wiki_root", "category_paths",
+                    "direct_write_paths", "trusted_promotion_paths"):
+            if key in payload and payload[key] != resolved[key]:
+                raise ValueError("Vault lane policy changed; reinitialize the profile")
     return provider
 
 
 def main() -> int:
     read_mode = len(sys.argv) == 4 and sys.argv[1] == "--read"
     capture_mode = len(sys.argv) == 4 and sys.argv[1] == "--capture"
-    if read_mode or capture_mode:
+    preflight_mode = len(sys.argv) == 4 and sys.argv[1] in {"--validate-capture", "--check-connectors"}
+    if read_mode or capture_mode or preflight_mode:
         plugin_path = Path(sys.argv[2]).resolve()
         payload_path = Path(sys.argv[3]).resolve()
     elif len(sys.argv) == 3:
@@ -105,7 +139,25 @@ def main() -> int:
         return 2
 
     payload = _load_private_payload(payload_path)
-    provider = _load_provider(plugin_path, payload)
+    try:
+        provider = _load_provider(plugin_path, payload, capture_authority=capture_mode or preflight_mode)
+    except ValueError as exc:
+        if not (read_mode or capture_mode or preflight_mode):
+            raise
+        print(json.dumps({"error": str(exc)}, sort_keys=True))
+        return 0
+
+    if preflight_mode:
+        try:
+            args = provider._normalize_capture_args(payload.get("capture_args"))
+            provider._validate_capture_connectors(args)
+            result = {"ok": True}
+        except ValueError as exc:
+            result = {"error": str(exc)}
+        except Exception as exc:
+            result = {"error": f"Vault capture preflight failed ({type(exc).__name__})"}
+        print(json.dumps(result, ensure_ascii=False, sort_keys=True))
+        return 0
 
     if capture_mode:
         capture_args = payload.get("capture_args")
@@ -159,9 +211,12 @@ def main() -> int:
         try:
             path = provider._resolve_vault_path(str(payload["requested_path"]))
             max_chars = max(1, min(int(payload["max_chars"]), 10_000_000))
-            text = path.read_text(errors="ignore")
+            rel = provider._rel(path)
+            text = path.read_text(encoding="utf-8", errors="strict" if provider._is_generated_rel(rel) else "ignore")
+            if provider._generated_privacy(rel, text) == "personal" and not provider._private_access():
+                raise ValueError("Path is outside this profile's allowed vault lanes")
             result = {
-                "path": provider._rel(path),
+                "path": rel,
                 "content": text[:max_chars],
                 "truncated": len(text) > max_chars,
             }

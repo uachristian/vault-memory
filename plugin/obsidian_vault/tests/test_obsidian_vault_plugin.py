@@ -281,7 +281,7 @@ def test_cross_profile_captures_share_one_vault_lock_and_preserve_updates(tmp_pa
     providers = []
     for profile, home in (
         ('default', root_home),
-        ('assistant', root_home / 'profiles/assistant'),
+        ('reader', root_home / 'profiles/reader'),
     ):
         provider = mod.ObsidianVaultMemoryProvider()
         provider._vault = vault
@@ -609,7 +609,8 @@ def test_capture_payload_is_private_at_creation_and_drops_unbounded_unknown_fiel
         observed['mode'] = payload_path.stat().st_mode & 0o777
         observed['size'] = payload_path.stat().st_size
         observed['payload'] = json.loads(payload_path.read_text())
-        return subprocess.CompletedProcess(command, 0, json.dumps({'status': 'created', 'path': '10-RAW/inbox/test.md'}), '')
+        result = {'ok': True} if '--validate-capture' in command else {'status': 'created', 'path': '10-RAW/inbox/test.md'}
+        return subprocess.CompletedProcess(command, 0, json.dumps(result), '')
 
     monkeypatch.setattr(mod.subprocess, 'run', inspect_payload)
     result = json.loads(provider.handle_tool_call('obsidian_vault_capture', {
@@ -1139,7 +1140,7 @@ def test_capture_canonicalizes_target_before_trusted_lane_policy(tmp_path):
             'target_path': target_path,
             'related_hub': '20-WIKI/concepts/README.md',
         })
-        assert 'outside the approved trusted-promotion lanes' in out
+        assert 'safe vault-relative path' in out
 
     assert not (tmp_path / '20-WIKI/beta/traversal-beta-escape.md').exists()
     assert not (tmp_path / 'private/traversal-personal-escape.md').exists()
@@ -1416,16 +1417,17 @@ def _indexed_provider(mod, tmp_path, *, content='stable retrieval anchor'):
     return provider
 
 
-def _retrieval_quality_provider(tmp_path, monkeypatch, notes):
-    """Synthetic schema-v3 index only: no source vault is created or read."""
+def _retrieval_quality_provider(tmp_path, monkeypatch, notes, *, vault=None):
+    """Synthetic index with root identity but no v4 truth stamp."""
     mod = load_plugin()
     provider = mod.ObsidianVaultMemoryProvider()
     provider._profile = 'default'
     provider._config = {}
-    provider._vault = tmp_path / 'nonexistent-source'
+    provider._vault = vault if vault is not None else tmp_path / 'nonexistent-source'
     provider._index_path = tmp_path / 'quality.sqlite3'
-    with sqlite3.connect(provider._index_path) as conn:
+    with provider._conn() as conn:
         provider._create_index_tables(conn)
+        conn.execute("INSERT INTO meta VALUES ('vault_root', ?)", (provider._expected_index_root(),))
         for path, text in notes.items():
             meta = mod._note_metadata(path, text)
             conn.execute('INSERT INTO vault_fts VALUES (?, ?, ?, ?, ?)',
@@ -1968,7 +1970,7 @@ def test_schema_v2_source_is_copied_then_upgraded(tmp_path):
 
     assert result['mode'] == 'upgrade'
     with sqlite3.connect(candidate) as conn:
-        assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '3'
+        assert conn.execute("SELECT value FROM meta WHERE key='schema_version'").fetchone()[0] == '4'
         columns = {row[1] for row in conn.execute('PRAGMA table_info(note_meta)')}
     assert {'source_mtime_ns', 'source_size'}.issubset(columns)
 
@@ -2175,15 +2177,14 @@ def test_capture_without_system_id_unchanged(tmp_path):
 
 def _hide_applied_provider(tmp_path, monkeypatch, target_status='published', applied_to='20-WIKI/quality/published.md'):
     tmp_path.mkdir(parents=True, exist_ok=True)
+    vault = tmp_path / 'vault'
     provider = _retrieval_quality_provider(tmp_path, monkeypatch, {
         '20-WIKI/quality/_drafts/snap.md': _quality_note(status='applied', applied_to=applied_to, title='Snap'),
         '20-WIKI/quality/other.md': _quality_note(title='Other', body='needle ' + 'ordinary ' * 50),
-    })
-    vault = tmp_path / 'vault'
+    }, vault=vault)
     (vault / '20-WIKI/quality').mkdir(parents=True)
     (vault / 'AGENTS.md').write_text('policy')
     (vault / '20-WIKI/quality/published.md').write_text(f'---\nstatus: {target_status}\n---\n# Pub\n')
-    provider._vault = vault
     return provider
 
 
@@ -2205,7 +2206,7 @@ def test_search_keeps_draft_when_target_unpublished_or_missing(tmp_path, monkeyp
 
 def _dated_note(title, updated, body, tags='', extra=''):
     tag_line = f'tags: [{tags}]\n' if tags else ''
-    return f'---\ntitle: {title}\nstatus: published\nupdated: {updated}\n{tag_line}{extra}---\n{body}\n'
+    return f'---\ntitle: {title}\nstatus: published\ncreated: {updated}\nupdated: {updated}\n{tag_line}{extra}---\n{body}\n'
 
 
 def test_recency_ranks_newer_completion_note_above_older_remaining_work(tmp_path, monkeypatch):

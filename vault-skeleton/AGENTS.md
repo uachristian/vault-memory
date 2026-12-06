@@ -35,11 +35,11 @@ replace an existing one); `append` = bottom only; `read`; `none`.
 | Path | Agent (default profile) | Other agent profiles | Owner |
 |---|---|---|---|
 | `00-INDEX.md`, `AGENTS.md`, `SCHEMA.md` | read | read | write |
-| `00-SYSTEM/` | read (generator only writes) | read | read |
-| `log.md` | append | append | append |
-| `10-RAW/inbox/` | write | write | write |
-| `20-WIKI/<category>/` | draft + trusted promote | draft + trusted promote | write |
-| `20-WIKI/projects/*-current-state.md` | draft | draft | write |
+| `00-SYSTEM/generated/` | read-only (never a capture target) | read-only (private pages fenced) | generator only |
+| `log.md` | append | append (disabled when `read_only: true`) | append |
+| `10-RAW/inbox/` | write | write (disabled when `read_only: true`) | write |
+| `20-WIKI/<category>/` | draft + trusted promote | read-only when `read_only: true` or outside `writable_profiles`; otherwise draft + trusted promote | write |
+| `20-WIKI/projects/*-current-state.md` | structured `hub-update` draft | read-only when `read_only: true` or outside `writable_profiles`; otherwise draft | write |
 | `30-OUTPUT/` | read | read | write |
 | `90-LAB/` | read | per-profile grant | write |
 | `99-ARCHIVE/` | none | none | write |

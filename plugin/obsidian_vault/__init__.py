@@ -14,8 +14,10 @@ Markdown remains canonical; the SQLite index is disposable.
 from __future__ import annotations
 
 import hashlib
+import html
 import json
 import os
+import posixpath
 import re
 import sqlite3
 import stat
@@ -24,9 +26,10 @@ import sys
 import threading
 import time
 import unicodedata
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import Any, Dict, Iterable, List, Optional
+from urllib.parse import unquote
 
 try:
     import fcntl as _fcntl
@@ -39,7 +42,8 @@ from tools.registry import tool_error
 # Default vault layout. Every value is overridable in plugin config; see
 # docs/install.md. Paths are vault-relative and use a trailing "/" for lanes.
 _DEFAULT_WIKI_ROOT = "20-WIKI/"
-_DEFAULT_ALLOW_PATHS = ["AGENTS.md", "SCHEMA.md", "00-INDEX.md", "20-WIKI/", "10-RAW/inbox/"]
+_DEFAULT_GENERATED_PATHS = ["00-SYSTEM/generated/"]
+_DEFAULT_ALLOW_PATHS = ["AGENTS.md", "SCHEMA.md", "00-INDEX.md", "20-WIKI/", "10-RAW/inbox/", *_DEFAULT_GENERATED_PATHS]
 _DEFAULT_DENY_PATHS = [".obsidian/", "99-ARCHIVE/"]
 _DEFAULT_PRIVATE_PATHS = ["private/"]
 _DEFAULT_DIRECT_WRITE_PATHS = ["10-RAW/inbox/"]
@@ -50,6 +54,7 @@ _DEFAULT_CATEGORY_PATHS = {
     "system": "20-WIKI/systems",
     "integration": "20-WIKI/integrations",
     "project": "20-WIKI/projects",
+    "incident": "20-WIKI/incidents",
     "vendor": "20-WIKI/vendors",
     "customer": "20-WIKI/customers",
     "inbox": "10-RAW/inbox",
@@ -63,6 +68,18 @@ _DEFAULT_PRIVATE_INTENT_TERMS = [
 ]
 _DEFAULT_SHORT_SEARCH_TERMS = ["ai", "ap", "ar", "hr", "ml", "po", "qa", "ui"]
 _CATEGORY_RE = re.compile(r"[a-z][a-z0-9_-]{0,39}")
+_TRUTH_COLUMNS = (
+    "doc_type", "state", "valid_as_of", "review_by", "system", "superseded_by", "generated_privacy",
+)
+_INDEX_SCHEMA_VERSION = "4"
+_TRUTH_RULES_VERSION = "2"
+_CAPTURE_KINDS = ("record", "decision", "hub-update", "incident", "research", "howto")
+_DATED_KINDS = {"record", "decision", "incident"}
+_BANNED_STATE_WORDS = frozenset({
+    "pending", "installed", "approved", "rejected", "deployed", "undeployed", "live",
+    "shipped", "done", "complete", "completed", "fixed", "resolved", "blocked", "hold",
+    "held", "paused", "retired", "superseded", "final", "current", "latest", "new", "old", "wip",
+})
 
 _PROVIDER_NAME = "obsidian_vault"
 _MAX_FILE_CHARS = 220_000
@@ -88,7 +105,7 @@ _MACOS_DATALESS_FLAG = 0x40000000
 # walks against the same disposable index.
 _INDEX_REFRESH_LOCK = threading.Lock()
 _INDEX_REFRESH_THREADS: dict[str, threading.Thread] = {}
-_INDEX_REFRESH_LAST_ATTEMPT: dict[str, float] = {}
+_INDEX_REFRESH_LAST_ATTEMPT: dict[tuple[str, str], float] = {}
 
 SEARCH_SCHEMA = {
     "name": "obsidian_vault_search",
@@ -140,6 +157,22 @@ CAPTURE_SCHEMA = {
             "content": {"type": "string", "description": "The durable fact/update to capture. No secrets."},
             "title": {"type": "string", "description": "Optional title for a new note or draft proposal."},
             "slug": {"type": "string", "description": "Optional filename slug without .md."},
+            "kind": {"type": "string", "enum": list(_CAPTURE_KINDS)},
+            "valid_as_of": {"type": "string", "description": "Evidence date as YYYY-MM-DD."},
+            "episode_id": {"type": "string", "description": "Optional incident episode identifier."},
+            "supersedes": {"type": "string", "description": "Prior note path or stem; does not edit that note."},
+            "review_window_days": {"type": "integer", "enum": [14, 30]},
+            "hub_patch": {
+                "type": "object", "additionalProperties": False,
+                "properties": {
+                    key: {"type": "array", "items": {"type": "object" if key in {
+                        "replace_status", "add_open_items", "close_open_items"
+                    } else "string"}}
+                    for key in ("replace_status", "add_status", "add_open_items", "close_open_items",
+                                "add_recent_changes", "add_decisions")
+                },
+                "description": "Typed changes for a manual, hash-bound hub-update draft.",
+            },
             "target_path": {"type": "string", "description": "Optional explicit vault-relative .md path. Must be in an allowed Hermes write/draft lane."},
             "related_hub": {
                 "type": "string",
@@ -266,7 +299,68 @@ class ConfigPolicyError(RuntimeError):
     """Plugin settings exist but cannot be read; access policy must fail closed."""
 
 
-_POLICY_LIST_KEYS = ("allow_paths", "deny_paths", "private_paths", "private_profiles", "private_autocontext_profiles")
+_POLICY_LIST_KEYS = (
+    "allow_paths", "deny_paths", "private_paths", "private_profiles", "private_autocontext_profiles",
+    "generated_paths", "legal_hold_fallback_paths", "writable_profiles",
+)
+
+
+def _read_config_file(path: Path) -> Optional[str]:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return None
+    if not path.is_file():
+        raise OSError("not a readable configuration file")
+    return path.read_text(encoding="utf-8")
+
+
+def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON key")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("invalid JSON constant")
+
+
+def _load_policy_json(raw: str | bytes) -> Any:
+    return json.loads(raw, object_pairs_hook=_unique_json_fields, parse_constant=_reject_json_constant)
+
+
+def _load_json_config(path: Path) -> dict[str, Any]:
+    try:
+        raw = _read_config_file(path)
+        if raw is None:
+            return {}
+        data = _load_policy_json(raw)
+        if not isinstance(data, dict):
+            raise ValueError("expected a JSON object")
+        return data
+    except (OSError, ValueError, RecursionError) as exc:
+        raise ConfigPolicyError(f"{path.name} is not a readable JSON object") from exc
+
+
+def _matches_prefix(rel: str, prefix: str) -> bool:
+    path, base = (_policy_key(x.strip("/")) for x in (rel, prefix))
+    return bool(base) and (path == base or path.startswith(base + "/"))
+
+
+def _safe_rel(value: str) -> bool:
+    return bool(value) and "\\" not in value and not any(
+        part in {"", ".", ".."} for part in value.split("/")
+    ) and not any(ord(c) < 32 for c in value)
+
+
+def _safe_prefix_list(value: Any) -> bool:
+    return isinstance(value, list) and all(
+        isinstance(item, str) and item == item.strip() and item.isprintable() and _safe_rel(item.rstrip("/"))
+        for item in value
+    )
 
 
 def _load_yaml_plugin_section(hermes_home: Path) -> dict[str, Any]:
@@ -276,12 +370,12 @@ def _load_yaml_plugin_section(hermes_home: Path) -> dict[str, Any]:
     section raises instead of silently falling back to the default policy.
     """
     cfg_path = hermes_home / "config.yaml"
-    if not cfg_path.is_file():
-        return {}
     try:
-        raw = cfg_path.read_text(encoding="utf-8")
+        raw = _read_config_file(cfg_path)
     except (OSError, UnicodeDecodeError) as exc:
         raise ConfigPolicyError(f"cannot read {cfg_path.name}: {exc.__class__.__name__}") from exc
+    if raw is None:
+        return {}
     try:
         import yaml  # type: ignore
     except ImportError as exc:
@@ -290,9 +384,49 @@ def _load_yaml_plugin_section(hermes_home: Path) -> dict[str, Any]:
                 f"{cfg_path.name} has a plugins.{_PROVIDER_NAME} section but PyYAML is not installed"
             ) from exc
         return {}
+
+    _merge_sentinel = object()
+
+    class StrictSafeLoader(yaml.SafeLoader):
+        def __init__(self, stream):
+            super().__init__(stream)
+            self._validated_mapping_nodes: set[int] = set()
+
+        def _validate_mapping_duplicates(self, node, deep=False):
+            # Validate each MappingNode once in its original unflattened state
+            # so reused/chained ``<<`` anchors (which PyYAML flattens in place)
+            # are not rechecked after flattening, while duplicate explicit keys
+            # in any mapping or inline merge source still fail closed.
+            node_id = id(node)
+            if node_id in self._validated_mapping_nodes:
+                return
+            self._validated_mapping_nodes.add(node_id)
+            seen_explicit: set[Any] = set()
+            for key_node, value_node in node.value:
+                if key_node.tag == "tag:yaml.org,2002:merge":
+                    key: Any = _merge_sentinel
+                    if isinstance(value_node, yaml.MappingNode):
+                        self._validate_mapping_duplicates(value_node, deep=deep)
+                    elif isinstance(value_node, yaml.SequenceNode):
+                        for item in value_node.value:
+                            if isinstance(item, yaml.MappingNode):
+                                self._validate_mapping_duplicates(item, deep=deep)
+                else:
+                    key = self.construct_object(key_node, deep=deep)
+                try:
+                    if key in seen_explicit:
+                        raise ValueError("duplicate YAML key")
+                    seen_explicit.add(key)
+                except TypeError as exc:
+                    raise ValueError("invalid YAML mapping key") from exc
+
+        def construct_mapping(self, node, deep=False):
+            self._validate_mapping_duplicates(node, deep=deep)
+            return super().construct_mapping(node, deep=deep)
+
     try:
-        data = yaml.safe_load(raw)
-    except yaml.YAMLError as exc:
+        data = yaml.load(raw, Loader=StrictSafeLoader)
+    except (yaml.YAMLError, ValueError, RecursionError) as exc:
         raise ConfigPolicyError(f"{cfg_path.name} is not valid YAML") from exc
     if data is None:
         return {}
@@ -517,6 +651,183 @@ def _json_list(value: Any) -> list[Any]:
         return []
 
 
+def _capture_truth_fields(args: dict[str, Any]) -> dict[str, str]:
+    kind = args.get("kind")
+    if not kind:
+        return {}
+    fields = {"type": kind}
+    if kind in _DATED_KINDS:
+        fields["state"] = "historical"
+    for key in ("valid_as_of", "episode_id", "supersedes"):
+        if args.get(key):
+            fields[key.replace("_", "-")] = json.dumps(args[key], ensure_ascii=False) if key == "supersedes" else args[key]
+    return fields
+
+
+def _calendar_date(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) or not _iso_date(value):
+        raise ValueError(f"{label} must be a valid YYYY-MM-DD calendar date")
+    return value
+
+
+def _string_leaves(value: Any) -> Iterable[str]:
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from _string_leaves(child)
+    elif isinstance(value, list):
+        for child in value:
+            yield from _string_leaves(child)
+
+
+def _patch_line(value: Any, label: str, *, bullet: bool = False) -> str:
+    if (not isinstance(value, str) or not value.strip() or len(value) > _MAX_CAPTURE_FIELD_CHARS
+            or len(value.splitlines()) != 1 or any(ord(c) < 32 for c in value)
+            or any(marker in value for marker in ("```", "~~~", "<!--", "-->", "%%", "![["))
+            or re.search(r"<[A-Za-z/!?]|!\[", value)):
+        raise ValueError(f"{label} must be one safe Markdown line")
+    value = value.strip()
+    if bullet and not re.fullmatch(r"(?:> )?- \S.*", value):
+        raise ValueError(f"{label} must be a bullet line")
+    return value
+
+
+def _markdown_ref_labels(text: str) -> set[str]:
+    labels: set[str] = set()
+    for match in re.finditer(r"(?m)^[ \t]{0,3}\[([^\]]+)\]:[ \t]*(?:\r?\n[ \t]*)?\S", text):
+        norm = re.sub(r"\s+", " ", match.group(1).strip()).casefold()
+        if norm:
+            labels.add(norm)
+    return labels
+
+
+def _status_evidence_words(line: str, ref_labels: Optional[set[str]] = None) -> list[str]:
+    # A reference definition can itself be presented as a status bullet.
+    if re.match(r"^(?:>\s*)?(?:-\s+)?\[[^\]]+\]:", line):
+        return []
+    label = r"\[(?:\\.|[^\[\]\\]|\[[^\]]*\])*\]"
+    stripped = re.sub(
+        rf"\[\[[^\]]+\]\]|{label}(?:\s*\[[^\]]*\]|\((?:\\.|[^()\\]|\([^()]*\))*\))"
+        r"|<https?://[^>]+>|https?://\S+",
+        " ", line, flags=re.IGNORECASE,
+    )
+    if ref_labels:
+        def _drop_shortcut(match: re.Match[str]) -> str:
+            norm = re.sub(r"\s+", " ", match.group(1).strip()).casefold()
+            return " " if norm in ref_labels else match.group(0)
+        stripped = re.sub(r"\[((?:\\.|[^\[\]\\])+)\]", _drop_shortcut, stripped)
+    # Ignore presentation changes and punctuation left around removed citations.
+    return re.findall(r"\w+", _policy_key(stripped))
+
+
+def _normalize_hub_patch(value: Any, *, verified: bool, ref_labels: Optional[set[str]] = None) -> dict[str, Any]:
+    bullet_keys = {"add_status", "add_recent_changes", "add_decisions"}
+    object_keys = {
+        "replace_status": ({"old", "new"}, set()),
+        "add_open_items": ({"text", "owner"}, {"since", "expires"}),
+        "close_open_items": ({"match", "outcome", "evidence"}, set()),
+    }
+    if not isinstance(value, dict) or set(value) - (bullet_keys | object_keys.keys()):
+        raise ValueError("hub_patch must be an object with supported operation keys")
+    result: dict[str, list[Any]] = {}
+    has_status_evidence = False
+    for key, entries in value.items():
+        if not isinstance(entries, list) or len(entries) > 50:
+            raise ValueError(f"hub_patch.{key} must be a list of at most 50 entries")
+        for entry in entries:
+            if key in bullet_keys:
+                row = _patch_line(entry, key, bullet=True)
+                if key == "add_recent_changes" and not re.search(r"\[\[[^\[\]]+\]\]", row):
+                    raise ValueError("add_recent_changes requires a wikilink")
+                if verified and key == "add_status":
+                    has_status_evidence |= bool(_status_evidence_words(row, ref_labels))
+            else:
+                required, optional = object_keys[key]
+                if not isinstance(entry, dict) or not required <= entry.keys() or entry.keys() - (required | optional):
+                    raise ValueError(f"hub_patch.{key} has invalid entry keys")
+                row = {field: (_calendar_date(item, field) if field in optional else
+                               _patch_line(item, field, bullet=key == "replace_status"))
+                       for field, item in entry.items()}
+                if key == "replace_status":
+                    if row["old"] == row["new"]:
+                        raise ValueError("replace_status must actually change the old bullet")
+                    if verified:
+                        new_words = _status_evidence_words(row["new"], ref_labels)
+                        has_status_evidence |= bool(
+                            new_words and new_words != _status_evidence_words(row["old"], ref_labels)
+                        )
+                if key == "close_open_items" and row["outcome"] not in {"done", "dropped", "expired-unverified"}:
+                    raise ValueError("close_open_items outcome is unsupported")
+                if key == "add_open_items" and row.get("since", "") > row.get("expires", "9999-12-31"):
+                    raise ValueError("open item expires before its since date")
+            result.setdefault(key, []).append(row)
+    if not result:
+        raise ValueError("hub_patch must contain at least one change")
+    if verified and not has_status_evidence:
+        raise ValueError("link-only or open-items-only hub-update cannot set valid_as_of; add verified status evidence")
+    return result
+
+
+def _iso_date(value: Any) -> str:
+    stamp = str(value or "")[:10]
+    try:
+        return date.fromisoformat(stamp).isoformat() if re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", stamp) else ""
+    except ValueError:
+        return ""
+
+
+def _note_truth(rel: str, fm: dict[str, str], *, generated: bool = False) -> dict[str, str]:
+    path = PurePosixPath(_policy_key(rel))
+    kind = fm.get("type", "").lower()
+    if generated:
+        kind = "generated"
+    elif "_drafts" in path.parts:
+        kind = ""
+    elif kind not in {"hub", "record", "incident", "decision", "research", "howto"}:
+        kind = ""
+        if path.stem.endswith("-current-state"):
+            kind = "hub"
+        elif path.stem not in {"readme", "index"}:
+            for folder, inferred in (("records", "record"), ("incidents", "incident"), ("decisions", "decision")):
+                if folder in path.parts[:-1]:
+                    kind = inferred
+                    break
+    state = fm.get("state", "").lower()
+    superseded_by = fm.get("superseded-by", "")
+    if generated:
+        state = ""
+        superseded_by = ""
+    elif superseded_by or fm.get("status", "").lower() in {"superseded", "archived", "retired"}:
+        state = "superseded"
+    elif state not in {"current", "historical", "superseded", "rejected"}:
+        state = "historical" if kind in _DATED_KINDS else ("current" if kind == "hub" else "")
+    verified = _iso_date(fm.get("valid-as-of"))
+    if generated:
+        verified = verified or _iso_date(fm.get("updated")) or _iso_date(fm.get("created"))
+    return {
+        "doc_type": kind, "state": state, "valid_as_of": verified,
+        "review_by": _iso_date(fm.get("review-by")), "system": fm.get("system", "")[:100],
+        "superseded_by": superseded_by[:300], "generated_privacy": "",
+    }
+
+
+def _freshness(truth: dict[str, str]) -> tuple[str, str]:
+    kind, state = truth["doc_type"], truth["state"]
+    verified, review = truth["valid_as_of"], truth["review_by"]
+    if kind == "generated":
+        return "generated", f"generated snapshot ({verified or 'date unknown'}); not live evidence"
+    if state in {"superseded", "historical", "rejected"}:
+        return state, f"{state.upper()}: not current evidence"
+    if kind == "hub" and (not verified or verified > date.today().isoformat()):
+        return "unknown", "freshness UNKNOWN: no usable valid-as-of; re-verify"
+    if review and date.today().isoformat() > review:
+        return "stale", f"STALE: review-by {review} has passed; re-verify"
+    if state == "current":
+        return "current", f"current as of {verified}" if verified else "current (declared)"
+    return "", ""
+
+
 class ObsidianVaultMemoryProvider(MemoryProvider):
     """Profile-scoped Obsidian retrieval and AGENTS.md-compliant capture."""
 
@@ -524,8 +835,10 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         self._hermes_home: Path = _default_hermes_home()
         self._profile = "default"
         self._vault: Optional[Path] = None
+        self._index_vault_identity: Optional[tuple[Path, str]] = None
         self._config: dict[str, Any] = {}
         self._config_error: Optional[str] = None
+        self._config_from_disk = False
         self._index_path: Optional[Path] = None
         self._last_index = 0.0
         self._index_dirty = False
@@ -539,19 +852,39 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         """config.yaml ``plugins.obsidian_vault`` overlaid by ``obsidian_vault.json``."""
         home = hermes_home or self._hermes_home
         cfg: dict[str, Any] = _load_yaml_plugin_section(home)
-        cfg_path = home / "obsidian_vault.json"
-        if cfg_path.exists():
-            try:
-                loaded = json.loads(cfg_path.read_text())
-            except (OSError, ValueError) as exc:
-                raise ConfigPolicyError(f"{cfg_path.name} is not valid JSON") from exc
-            if not isinstance(loaded, dict):
-                raise ConfigPolicyError(f"{cfg_path.name} is not a JSON object")
-            cfg.update(loaded)
+        cfg.update(_load_json_config(home / "obsidian_vault.json"))
         for key in _POLICY_LIST_KEYS:
-            if key in cfg and cfg[key] is not None and not isinstance(cfg[key], list):
-                raise ConfigPolicyError(f"plugins.{_PROVIDER_NAME}.{key} must be a list")
+            if key in cfg and cfg[key] is not None and (
+                not isinstance(cfg[key], list) or any(not isinstance(item, str) for item in cfg[key])
+            ):
+                raise ConfigPolicyError(f"plugins.{_PROVIDER_NAME}.{key} must be a list of strings")
+        if "read_only" in cfg and type(cfg["read_only"]) is not bool:
+            raise ConfigPolicyError("read_only must be a boolean")
+        if "writable_profiles" in cfg and (
+            not isinstance(cfg["writable_profiles"], list) or any(not name.strip() for name in cfg["writable_profiles"])
+        ):
+            raise ConfigPolicyError("writable_profiles must contain nonempty profile names")
+        for key in ("generated_paths", "legal_hold_fallback_paths"):
+            if key in cfg and not _safe_prefix_list(cfg[key]):
+                raise ConfigPolicyError(f"{key} must contain vault-relative path prefixes")
+        if cfg.get("legal_hold_path") is not None and (
+            not isinstance(cfg["legal_hold_path"], str) or not cfg["legal_hold_path"].strip()
+        ):
+            raise ConfigPolicyError("legal_hold_path must be a nonempty file path")
+        if cfg.get("vault_path") is not None and not isinstance(cfg["vault_path"], str):
+            raise ConfigPolicyError("vault_path must be a string")
         return cfg
+
+    def _is_read_only(self, config: Optional[dict[str, Any]] = None) -> bool:
+        cfg = self._config if config is None else config
+        writable = cfg.get("writable_profiles", [])
+        return bool(self._config_error or cfg.get("read_only", False) is not False
+                    or not isinstance(writable, list)
+                    or (writable and self._profile not in writable))
+
+    def _assert_writable(self) -> None:
+        if self._is_read_only():
+            raise ValueError("Vault capture is disabled for this read-only profile")
 
     def is_available(self) -> bool:
         try:
@@ -568,14 +901,10 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
     def save_config(self, values: Dict[str, Any], hermes_home: str) -> None:
         home = Path(hermes_home).expanduser()
         cfg_path = home / "obsidian_vault.json"
-        existing = {}
-        if cfg_path.exists():
-            try:
-                existing = json.loads(cfg_path.read_text())
-            except Exception:
-                existing = {}
+        existing = _load_json_config(cfg_path)
         existing.update(values)
-        cfg_path.write_text(json.dumps(existing, indent=2, sort_keys=True) + "\n")
+        rendered = json.dumps(existing, indent=2, sort_keys=True, allow_nan=False) + "\n"
+        cfg_path.write_text(rendered, encoding="utf-8")
 
     def get_config_schema(self) -> List[Dict[str, Any]]:
         return [
@@ -589,6 +918,8 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             {"key": "capture_gate", "description": "Durability gate for captures: off | shadow (log only) | enforce", "default": "shadow"},
             {"key": "max_prefetch_results", "description": "Relevant snippets injected per turn", "default": "6"},
             {"key": "max_related_notes", "description": "Outgoing links/backlinks returned per search result", "default": "4"},
+            {"key": "read_only", "description": "Disable vault capture for this profile", "default": False},
+            {"key": "ranking_mode", "description": "v1 evidence dates or legacy ranking", "default": "v1"},
             {"key": "recency_weight", "description": "0 = pure BM25; 1 = default recency/current-state boost; max 2", "default": "1.0"},
         ]
 
@@ -599,13 +930,17 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             self._config = self._load_config(self._hermes_home)
         except ConfigPolicyError as exc:
             # Fail closed: no vault, no lanes, every tool call refused.
-            self._config = {}
+            self._config = {"read_only": True, "allow_paths": []}
             self._vault = None
             self._config_error = str(exc)
             raise RuntimeError(f"obsidian_vault refused to start: {exc}") from exc
         self._config_error = None
+        self._config_from_disk = True
         vault_value = self._config.get("vault_path")
         self._vault = Path(vault_value).expanduser() if vault_value else _default_vault_path(self._hermes_home)
+        # Resolve once per configured session, not on each search over the local cache.
+        self._index_vault_identity = None
+        self._expected_index_root()
         self._index_path = self._hermes_home / "state" / "obsidian_vault" / "index.sqlite3"
         if self._index_path:
             _ensure_private_dir(self._index_path.parent)
@@ -613,10 +948,14 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
     def system_prompt_block(self) -> str:
         if not self._vault:
             return ""
-        return (
+        prompt = (
             "# Obsidian Vault Memory Provider\n"
             f"Active for profile `{self._profile}`. Vault markdown is the canonical durable workflow/project/system memory.\n"
             "Before answering documented workflow/project/system questions, rely on injected Obsidian Vault Context and use `obsidian_vault_search` / `obsidian_vault_read` for deeper grounding.\n"
+        )
+        if self._is_read_only():
+            return prompt + "This profile has read-only vault access."
+        return prompt + (
             "When a durable workflow, system, integration, SOP, project, vendor or customer fact/correction/decision surfaces, use `obsidian_vault_capture` in the same turn instead of waiting to be asked. "
             "Capture durable facts only: never balances, totals, quotes or today's status.\n"
             "For the user's personal/style preferences, use built-in memory; for durable project/system facts, use the vault. Never put secrets in vault captures."
@@ -637,6 +976,92 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             return [self._normalize_policy_prefix(str(x)) for x in value if str(x).strip()]
         return list(default)
 
+    def _generated_prefixes(self) -> list[str]:
+        # The standard lane stays generator-owned, even with extra custom lanes.
+        return sorted(set(_DEFAULT_GENERATED_PATHS + self._cfg_list("generated_paths", [])))
+
+    def _is_generated_rel(self, rel: str) -> bool:
+        return any(_matches_prefix(rel, p) for p in self._generated_prefixes())
+
+    @staticmethod
+    def _extract_generated_link_targets(full_text: str) -> Iterable[str]:
+        for m in re.finditer(r"\]\(\s*(?:<([^>\n]+)>|([^)\s]+))", full_text):
+            yield m.group(1) or m.group(2)
+        for m in re.finditer(r"(?m)^[ \t]{0,3}\[[^\]]+\]:[ \t]*(?:\r?\n[ \t]*)?(?:<([^>\n]+)>|(\S+))", full_text):
+            yield m.group(1) or m.group(2)
+        for m in re.finditer(r"\[\[([^\]|#\n]+)", full_text):
+            yield m.group(1)
+        for m in re.finditer(r"(?i)\b(?:href|src)\s*=\s*(?:\"([^\"]+)\"|'([^']+)'|([^\s>]+))", full_text):
+            yield m.group(1) or m.group(2) or m.group(3)
+
+    def _generated_privacy(self, rel: str, full_text: str) -> str:
+        if not self._is_generated_rel(rel):
+            return ""
+        paths = [PurePosixPath(_policy_key(value)) for value in (rel, unquote(rel))]
+        parts = {part for path in paths for part in (*path.parts, path.stem)}
+        unescaped_text = html.unescape(full_text)
+        texts = (_policy_key(full_text), _policy_key(unquote(full_text)), _policy_key(unescaped_text), _policy_key(unquote(unescaped_text)))
+        private_prefixes = self._private_prefixes()
+        for prefix in private_prefixes:
+            for value in (prefix, unquote(prefix)):
+                marker = _policy_key(value.strip("/"))
+                if marker and (PurePosixPath(marker).stem in parts or any(marker in text for text in texts)):
+                    return "personal"
+        base_dir = PurePosixPath(unquote(rel)).parent.as_posix()
+        if base_dir == ".":
+            base_dir = ""
+        for raw_target in self._extract_generated_link_targets(full_text):
+            target = html.unescape(raw_target).strip()
+            if not target or re.match(r"^[a-z][a-z0-9+.-]*:", target, re.IGNORECASE):
+                continue
+            target = target.split("#", 1)[0].split("?", 1)[0].strip()
+            if not target:
+                continue
+            decoded = unquote(target)
+            variants = {target.replace("\\", "/"), decoded.replace("\\", "/"), unquote(decoded).replace("\\", "/")}
+            for item in variants:
+                candidates = [posixpath.normpath(item.lstrip("/"))]
+                if base_dir and not item.startswith("/"):
+                    candidates.append(posixpath.normpath(posixpath.join(base_dir, item)))
+                for candidate in candidates:
+                    if not candidate or candidate == "." or candidate.startswith(".."):
+                        continue
+                    if any(_matches_prefix(candidate, p) or _matches_prefix(candidate, unquote(p)) for p in private_prefixes):
+                        return "personal"
+        return "public"
+
+    def _truth_stamp(self) -> str:
+        material = [_TRUTH_RULES_VERSION, self._generated_prefixes(), sorted(self._private_prefixes())]
+        return hashlib.sha256(json.dumps(material).encode()).hexdigest()
+
+    def _legal_hold_rules(self) -> tuple[list[str], bool]:
+        setting = self._config.get("legal_hold_path")
+        if setting is None:
+            return [], False
+        fallback = self._config.get("legal_hold_fallback_paths", [])
+        try:
+            path = self._hermes_home / Path(setting).expanduser()
+            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as stream:
+                info = os.fstat(stream.fileno())
+                maximum = 64 * 1024
+                if not stat.S_ISREG(info.st_mode) or info.st_size > maximum:
+                    raise ValueError("invalid legal hold file")
+                raw = stream.read(maximum + 1)
+                if len(raw) > maximum:
+                    raise ValueError("oversized legal hold file")
+            data = _load_policy_json(raw)
+            paths = data.get("paths") if isinstance(data, dict) else data
+            if not _safe_prefix_list(paths):
+                raise ValueError("invalid legal hold prefixes")
+            return list(paths), False
+        except (OSError, ValueError, TypeError, RuntimeError):
+            return (fallback, False) if fallback and _safe_prefix_list(fallback) else ([], True)
+
+    def _legal_hold_blocks(self, rel: str) -> bool:
+        held, unavailable = self._legal_hold_rules()
+        return unavailable or any(_matches_prefix(rel, prefix) for prefix in held)
+
     def _private_prefixes(self) -> list[str]:
         """Sealed private lanes: unreadable unless the profile is granted below."""
         return self._cfg_list("private_paths", _DEFAULT_PRIVATE_PATHS)
@@ -647,7 +1072,9 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
 
     def _allow_prefixes(self) -> list[str]:
         cfg_allow = self._config.get("allow_paths")
-        if isinstance(cfg_allow, list) and cfg_allow:
+        if self._config_error or cfg_allow == []:
+            return []
+        if isinstance(cfg_allow, list):
             allow = [self._normalize_policy_prefix(str(x)) for x in cfg_allow]
         else:
             allow = list(_DEFAULT_ALLOW_PATHS)
@@ -698,9 +1125,17 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         return sorted({r if r.endswith("/") else r + "/" for r in roots if (r if r.endswith("/") else r + "/").startswith(wiki)})
 
     def _policy_payload(self) -> dict[str, Any]:
-        """Effective policy forwarded to bounded workers (they never reread config)."""
+        """Effective policy forwarded to bounded workers."""
         return {
             "allow_paths": self._allow_prefixes(),
+            "read_only": self._is_read_only(),
+            "private_paths": self._private_prefixes(),
+            "private_access": self._private_access(),
+            "generated_paths": self._generated_prefixes(),
+            "legal_hold_path": self._config.get("legal_hold_path"),
+            "legal_hold_fallback_paths": self._config.get("legal_hold_fallback_paths", []),
+            "hermes_home": str(self._hermes_home),
+            "config_from_disk": self._config_from_disk,
             "deny_paths": self._deny_prefixes(),
             "wiki_root": self._wiki_root(),
             "category_paths": self._category_paths(),
@@ -713,7 +1148,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         return path.resolve().relative_to(self._vault.resolve()).as_posix()
 
     def _is_allowed_rel(self, rel: str) -> bool:
-        if self._config_error:
+        if self._config_error or (self._is_read_only() and self._legal_hold_blocks(rel)):
             return False
         rel = _policy_key(rel.strip("/"))
         for d in self._deny_prefixes():
@@ -798,6 +1233,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         conn.execute("DROP TABLE IF EXISTS vault_fts")
         conn.execute("DROP TABLE IF EXISTS note_meta")
         conn.execute("DROP TABLE IF EXISTS note_links")
+        self._create_truth_table(conn, reset=True)
         conn.execute(
             "CREATE VIRTUAL TABLE vault_fts USING fts5("
             "path UNINDEXED, title, aliases, tags, content)"
@@ -816,6 +1252,25 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         conn.execute("CREATE INDEX IF NOT EXISTS idx_note_links_source ON note_links(source_path)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_note_links_target ON note_links(target_slug)")
 
+    def _create_truth_table(self, conn: sqlite3.Connection, *, reset: bool = False) -> None:
+        if reset:
+            conn.execute("DROP TABLE IF EXISTS note_truth")
+        columns = ", ".join(f"{key} TEXT NOT NULL" for key in _TRUTH_COLUMNS)
+        conn.execute(f"CREATE TABLE IF NOT EXISTS note_truth (path TEXT PRIMARY KEY, {columns})")
+
+    def _forget_truth(self, conn: sqlite3.Connection, rel: str) -> None:
+        conn.execute("DELETE FROM note_truth WHERE path = ?", (rel,))
+
+    def _truth_is_current(self, conn: sqlite3.Connection) -> bool:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(note_truth)")}
+        if not set(_TRUTH_COLUMNS).issubset(columns):
+            return False
+        try:
+            found = dict(conn.execute("SELECT key, value FROM meta WHERE key IN ('schema_version','truth_stamp')"))
+        except sqlite3.OperationalError:
+            return False
+        return found == {"schema_version": _INDEX_SCHEMA_VERSION, "truth_stamp": self._truth_stamp()}
+
     def _is_dataless(self, path: Path) -> bool:
         """Return True for a macOS File Provider placeholder with no local bytes."""
         try:
@@ -827,7 +1282,21 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         return bool(getattr(info, "st_flags", 0) & _MACOS_DATALESS_FLAG)
 
     def _read_index_text(self, path: Path) -> str:
-        return path.read_text(errors="ignore")[:_MAX_FILE_CHARS]
+        return path.read_text(encoding="utf-8", errors="strict" if self._is_generated_rel(self._rel(path)) else "ignore")
+
+    def _expected_index_root(self) -> str:
+        vault = self._vault
+        if vault is None:
+            return ""
+        identity = self._index_vault_identity
+        if identity is None or identity[0] != vault:
+            identity = self._index_vault_identity = (vault, str(vault.resolve()))
+        return identity[1]
+
+    @staticmethod
+    def _index_matches_root(conn: sqlite3.Connection, vault_root: str) -> bool:
+        row = conn.execute("SELECT value FROM meta WHERE key='vault_root'").fetchone()
+        return bool(vault_root and row and row[0] == vault_root)
 
     def _build_index_database(self, destination: Path, *, source_index: Optional[Path] = None) -> dict[str, Any]:
         """Build a complete candidate or incrementally refresh a copied index.
@@ -838,6 +1307,12 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         still runs only inside the bounded subprocess worker, so a blocked macOS
         File Provider traversal cannot block an agent/tool thread.
         """
+        if self._vault is None:
+            raise ValueError("Vault path is not configured")
+        # The worker resolves the source itself. Never bless inherited rows with
+        # this identity unless the source database already proves it owns them.
+        vault_root = str(self._vault.resolve())
+        self._index_vault_identity = (self._vault, vault_root)
         _ensure_private_dir(destination.parent)
         destination.unlink(missing_ok=True)
         mode = "full"
@@ -850,13 +1325,13 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                 columns = {row[1] for row in source_conn.execute("PRAGMA table_info(note_meta)")}
                 required = {"source_mtime_ns", "source_size"}
                 indexed_files = int(source_conn.execute("SELECT count(*) FROM vault_fts").fetchone()[0])
-                if indexed_files > 0:
+                if indexed_files > 0 and self._index_matches_root(source_conn, vault_root):
                     candidate_conn = sqlite3.connect(str(destination), timeout=2.0)
                     try:
                         source_conn.backup(candidate_conn)
                     finally:
                         candidate_conn.close()
-                    mode = "incremental" if required.issubset(columns) else "upgrade"
+                    mode = "incremental" if required.issubset(columns) and self._truth_is_current(source_conn) else "upgrade"
             except (OSError, sqlite3.Error, TypeError, ValueError):
                 mode = "full"
                 destination.unlink(missing_ok=True)
@@ -873,13 +1348,13 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         else:
             conn = self._conn(destination)
             conn.execute("PRAGMA journal_mode=DELETE")
+            columns = {row[1] for row in conn.execute("PRAGMA table_info(note_meta)")}
+            for column in sorted({"source_mtime_ns", "source_size"} - columns):
+                conn.execute(f"ALTER TABLE note_meta ADD COLUMN {column} INTEGER NOT NULL DEFAULT -1")
             if mode == "upgrade":
-                conn.execute(
-                    "ALTER TABLE note_meta ADD COLUMN source_mtime_ns INTEGER NOT NULL DEFAULT -1"
-                )
-                conn.execute(
-                    "ALTER TABLE note_meta ADD COLUMN source_size INTEGER NOT NULL DEFAULT -1"
-                )
+                self._create_truth_table(conn, reset=True)
+                # Omitted notes retain last-good content and are retried later.
+                conn.execute("UPDATE note_meta SET source_mtime_ns = -1")
             existing = {
                 row[0]: (int(row[1]), int(row[2]))
                 for row in conn.execute("SELECT path, source_mtime_ns, source_size FROM note_meta")
@@ -899,6 +1374,10 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                     skipped_errors += 1
                     continue
                 seen.add(rel)
+                generated = self._is_generated_rel(rel)
+                if generated:
+                    # Reclassify each observed generated source through EOF.
+                    self._forget_truth(conn, rel)
                 if self._is_dataless(p):
                     skipped_dataless += 1
                     continue
@@ -908,17 +1387,25 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                     skipped_errors += 1
                     continue
                 fingerprint = (int(info.st_mtime_ns), int(info.st_size))
-                if mode in {"incremental", "upgrade"} and existing.get(rel) == fingerprint:
+                if not generated and existing.get(rel) == fingerprint:
                     unchanged_files += 1
                     continue
                 try:
-                    text = self._read_index_text(p)
+                    full_text = self._read_index_text(p)
+                    privacy = self._generated_privacy(rel, full_text) if generated else ""
+                    text = full_text[:_MAX_FILE_CHARS]
                 except Exception:
                     # Preserve the prior row for changed-but-temporarily-unreadable
                     # notes. The next bounded refresh can retry it.
                     skipped_errors += 1
                     continue
                 meta = _note_metadata(rel, text)
+                truth = _note_truth(rel, _frontmatter(text), generated=generated)
+                truth["generated_privacy"] = privacy
+                conn.execute(
+                    f"INSERT OR REPLACE INTO note_truth VALUES ({','.join('?' for _ in range(1 + len(_TRUTH_COLUMNS)))})",
+                    (rel, *(truth[key] for key in _TRUTH_COLUMNS)),
+                )
                 aliases = meta["aliases"]
                 tags = meta["tags"]
                 if mode in {"incremental", "upgrade"} and rel in existing:
@@ -956,23 +1443,33 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                 )
                 changed_files += 1
 
+            missing = set(existing) - seen
+            for rel in missing:
+                if self._is_generated_rel(rel):
+                    self._forget_truth(conn, rel)
             if mode == "incremental":
-                missing = set(existing) - seen
+                # Generator churn must not prevent withholding unverified pages.
+                ordinary_missing = {rel for rel in missing if not self._is_generated_rel(rel)}
                 removal_budget = max(1, int(len(existing) * 0.10))
-                if len(missing) > removal_budget:
+                if len(ordinary_missing) > removal_budget:
                     raise RuntimeError(
                         f"vault scan omitted {len(missing)} indexed notes; refusing a mass-removal candidate"
                     )
                 for rel in sorted(missing):
+                    if self._is_generated_rel(rel) and len(missing) == len(existing) and not changed_files:
+                        continue
                     conn.execute("DELETE FROM vault_fts WHERE path = ?", (rel,))
                     conn.execute("DELETE FROM note_meta WHERE path = ?", (rel,))
                     conn.execute("DELETE FROM note_links WHERE source_path = ?", (rel,))
+                    self._forget_truth(conn, rel)
                     removed_files += 1
 
             indexed_files = int(conn.execute("SELECT count(*) FROM vault_fts").fetchone()[0])
             indexed_at = time.time()
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('vault_root', ?)", (vault_root,))
             conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('indexed_at', ?)", (str(indexed_at),))
-            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version', '3')")
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('schema_version', ?)", (_INDEX_SCHEMA_VERSION,))
+            conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('truth_stamp', ?)", (self._truth_stamp(),))
             conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('indexed_files', ?)", (str(indexed_files),))
             conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('skipped_dataless', ?)", (str(skipped_dataless),))
             conn.execute("INSERT OR REPLACE INTO meta(key,value) VALUES('skipped_errors', ?)", (str(skipped_errors),))
@@ -1004,12 +1501,13 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             try:
                 required = {"vault_fts", "note_meta", "note_links", "meta"}
                 present = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type IN ('table','view')")}
-                if not required.issubset(present):
+                if not required.issubset(present) or not self._index_matches_root(conn, self._expected_index_root()):
                     return state
                 indexed_files = int(conn.execute("SELECT count(*) FROM vault_fts").fetchone()[0])
                 row = conn.execute("SELECT value FROM meta WHERE key='indexed_at'").fetchone()
                 indexed_at = float(row[0]) if row else 0.0
-                state.update(valid=indexed_files > 0 and indexed_at > 0, indexed_at=indexed_at, indexed_files=indexed_files)
+                state.update(valid=indexed_files > 0 and indexed_at > 0, indexed_at=indexed_at,
+                             indexed_files=indexed_files, truth_current=self._truth_is_current(conn))
                 return state
             finally:
                 conn.close()
@@ -1102,6 +1600,13 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             raise ValueError(f"capture content exceeds {_MAX_CAPTURE_CONTENT_CHARS} characters")
 
         normalized: dict[str, Any] = {"category": category, "content": content}
+        kind = args.get("kind")
+        if kind is not None and kind not in _CAPTURE_KINDS:
+            raise ValueError("capture kind is not supported")
+        if kind is not None:
+            normalized["kind"] = kind
+        if kind == "incident":
+            normalized["category"] = "incident"
         for key in ("title", "slug", "target_path", "related_hub", "source", "system_id"):
             raw_value = args.get(key)
             if raw_value is not None and not isinstance(raw_value, str):
@@ -1118,6 +1623,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             if value:
                 normalized[key] = value
 
+        self._normalize_v2_fields(args, normalized)
         related = args.get("related") or []
         if not isinstance(related, list):
             raise ValueError("related must be an array of vault-relative markdown paths")
@@ -1136,16 +1642,47 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         if normalized_related:
             normalized["related"] = normalized_related
 
-        secret_material = "\n".join(
-            value
-            for value in normalized.values()
-            if isinstance(value, str)
-        )
-        if normalized_related:
-            secret_material += "\n" + "\n".join(normalized_related)
+        secret_material = "\n".join(_string_leaves(normalized))
+        if isinstance(args.get("system_id"), str):
+            secret_material += "\n" + args["system_id"]
         if self._contains_secret(secret_material):
             raise ValueError("capture rejected: an argument looks like it may contain a secret/token/password")
         return normalized
+
+    def _normalize_v2_fields(self, args: dict[str, Any], out: dict[str, Any]) -> None:
+        kind = out.get("kind")
+        verified = args.get("valid_as_of")
+        if verified is not None:
+            if not kind or kind in {"decision", "incident"}:
+                raise ValueError("valid_as_of requires a verification-capable capture kind")
+            verified = _calendar_date(verified, "valid_as_of")
+            if verified > date.today().isoformat():
+                raise ValueError("valid_as_of cannot be in the future")
+            out["valid_as_of"] = verified
+        episode = args.get("episode_id")
+        if episode is not None:
+            if kind != "incident" or not isinstance(episode, str) or not re.fullmatch(r"[A-Za-z0-9._-]{1,80}", episode):
+                raise ValueError("episode_id must be a simple identifier for kind=incident")
+            out["episode_id"] = episode
+        supersedes = args.get("supersedes")
+        if supersedes is not None:
+            if (not kind or kind == "hub-update" or not isinstance(supersedes, str)
+                or not _safe_rel(supersedes) or len(supersedes) > _MAX_CAPTURE_FIELD_CHARS
+                or re.search(r"[\[\]|#^<>]", supersedes)):
+                raise ValueError("supersedes must be a vault-relative path or stem for a non-hub capture")
+            out["supersedes"] = supersedes
+        window = args.get("review_window_days")
+        if window is not None:
+            if kind != "hub-update" or not verified or type(window) is not int or window not in {14, 30}:
+                raise ValueError("review_window_days must be 14 or 30 for a dated hub-update")
+            out["review_window_days"] = window
+        patch_value = args.get("hub_patch")
+        if kind == "hub-update":
+            if not (out.get("target_path") or out.get("related_hub")):
+                raise ValueError("hub-update requires target_path or related_hub")
+            out["hub_patch"] = _normalize_hub_patch(patch_value, verified=bool(verified))
+        elif patch_value is not None:
+            raise ValueError("hub_patch is only supported for kind=hub-update")
 
     def _capture_operation_id(self, args: dict[str, Any]) -> str:
         canonical = self._normalize_capture_args(args)
@@ -1257,6 +1794,15 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         status = str(result.get("status") or "")
         if status == "drafted":
             expected_paths = {str(result.get("draft_path") or "")}
+            if result.get("draft_kind") == "hub-update":
+                try:
+                    target = str(result["target_path"])
+                    self._refuse_capture_path(target)
+                    if (not self._is_allowed_rel(target) or
+                            hashlib.sha256(self._secure_read_bytes_rel(target)).hexdigest() != result.get("base_sha256")):
+                        return False
+                except (KeyError, OSError, ValueError):
+                    return False
         elif status == "created_trusted_promote":
             if result.get("wiring_queue_recorded") is not True:
                 # The source commit is durable, but an exact retry must resume
@@ -1275,6 +1821,9 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         try:
             for rel, expected_digest in proofs.items():
                 if not re.fullmatch(r"[0-9a-f]{64}", str(expected_digest)):
+                    return False
+                self._refuse_capture_path(str(rel))
+                if not self._is_allowed_rel(str(rel)):
                     return False
                 current = self._secure_read_rel(str(rel))
                 current_digest = hashlib.sha256(current.encode("utf-8")).hexdigest()
@@ -1295,10 +1844,11 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         }
         return result
 
-    def _capture_bounded(self, args: dict[str, Any]) -> dict[str, Any]:
+    def _capture_bounded(self, args: dict[str, Any], *, validate_only: bool = False) -> dict[str, Any]:
         """Execute all source-backed capture work inside one killable worker."""
         if not self._vault:
             raise ValueError("Vault path is not configured")
+        self._assert_writable()
         capture_args = self._normalize_capture_args(args)
 
         timeout = max(0.1, min(float(self._config.get("capture_timeout_seconds") or _DEFAULT_CAPTURE_TIMEOUT_SECONDS), 60.0))
@@ -1334,7 +1884,8 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         worker_path = Path(__file__).with_name("index_worker.py")
         try:
             completed = subprocess.run(
-                [sys.executable, str(worker_path), "--capture", str(Path(__file__).absolute()), str(payload_path)],
+                [sys.executable, str(worker_path), "--validate-capture" if validate_only else "--capture",
+                 str(Path(__file__).absolute()), str(payload_path)],
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
@@ -1351,7 +1902,8 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             # A killed worker may have committed immediately before the
             # deadline. Refreshing an unchanged index is cheaper than hiding a
             # durable capture from other turns.
-            self._mark_index_dirty()
+            if not validate_only:
+                self._mark_index_dirty()
         if completed.returncode != 0:
             stderr_hash = hashlib.sha256(completed.stderr.encode("utf-8", errors="ignore")).hexdigest()[:16]
             raise RuntimeError(f"vault capture worker exited {completed.returncode} (stderr_sha256={stderr_hash})")
@@ -1374,7 +1926,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         payload_path = state_dir / f".refresh-{token}.json"
         timeout = max(5, min(int(self._config.get("rebuild_timeout_seconds") or _DEFAULT_REBUILD_TIMEOUT_SECONDS), 300))
         payload = {
-            "vault_path": str(self._vault),
+            "vault_path": self._expected_index_root(),
             "profile": self._profile,
             **self._policy_payload(),
             "source_index": str(self._index_path),
@@ -1445,18 +1997,21 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         if not self._vault or not self._index_path:
             return None
         key = str(self._index_path.resolve())
+        # A previous vault's attempt must not delay the new vault's first build.
+        # The writer lock still follows the index file, independently of root.
+        attempt_key = (key, self._expected_index_root())
         retry = max(1, int(self._config.get("refresh_retry_seconds") or _DEFAULT_REFRESH_RETRY_SECONDS))
         now = time.monotonic()
         with _INDEX_REFRESH_LOCK:
             existing = _INDEX_REFRESH_THREADS.get(key)
             if existing and existing.is_alive():
                 return existing
-            last_attempt = _INDEX_REFRESH_LAST_ATTEMPT.get(key)
+            last_attempt = _INDEX_REFRESH_LAST_ATTEMPT.get(attempt_key)
             # Even a dirty/forced refresh must obey cooldown after a failed attempt;
             # otherwise each search can launch another expensive iCloud walk.
             if last_attempt is not None and now - last_attempt < retry:
                 return None
-            _INDEX_REFRESH_LAST_ATTEMPT[key] = now
+            _INDEX_REFRESH_LAST_ATTEMPT[attempt_key] = now
             thread = threading.Thread(
                 target=self._refresh_index_bounded,
                 args=(key, self._index_dirty_generation),
@@ -1472,7 +2027,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             return False
         state = self._index_state()
         refresh = max(0, int(self._config.get("refresh_seconds") or _DEFAULT_REFRESH_SECONDS))
-        stale = not state["valid"] or force or self._index_dirty
+        stale = not state["valid"] or not state.get("truth_current", True) or force or self._index_dirty
         if state["valid"] and refresh == 0:
             stale = True
         elif state["valid"] and refresh > 0 and time.time() - state["indexed_at"] >= refresh:
@@ -1510,7 +2065,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                 break
         return " OR ".join(f'{t}*' for t in uniq) or '""'
 
-    def _indexed_link_resolver(self, conn: sqlite3.Connection):
+    def _indexed_link_resolver(self, conn: sqlite3.Connection, *, visible=None):
         """Request-local caches; lexical paths and indexed rows, never source I/O."""
         exact_cache: dict[str, Any] = {}
         bare_cache: dict[str, Any] = {}
@@ -1524,7 +2079,11 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             return exact_cache[path]
 
         def allowed(row):
-            return row if row and self._is_allowed_rel(row[0]) else None
+            if row is None:
+                return None
+            if visible is not None and not visible(row[0]):
+                return (None, None)  # known hidden target; omit the entire edge
+            return row if self._is_allowed_rel(row[0]) else None
 
         def resolve(source, target):
             key = (source, target)
@@ -1553,22 +2112,27 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                         candidate += ".md"
                     row = exact(candidate)
                     result = allowed(row)
+                    if row is None and visible is not None and self._is_generated_rel(candidate) and not visible(candidate):
+                        result = (None, None)
                     # A denied sibling is not permission to pick a different note.
-                    if row is None and not qualified:
+                    if row is None and result is None and not qualified:
                         slug = _note_slug_from_target(value)
                         if slug not in bare_cache:
                             matches = conn.execute(
                                 "SELECT path, title FROM note_meta WHERE slug = ? ORDER BY path LIMIT 2",
                                 (slug,),
                             ).fetchall()
-                            bare_cache[slug] = allowed(matches[0]) if len(matches) == 1 else None
+                            if any(allowed(match) == (None, None) for match in matches):
+                                bare_cache[slug] = (None, None)
+                            else:
+                                bare_cache[slug] = allowed(matches[0]) if len(matches) == 1 else None
                         result = bare_cache[slug]
             resolved_cache[key] = result
             return result
 
         return resolve
 
-    def _related_for_path(self, conn: sqlite3.Connection, path: str, limit: int = 4, *, resolver=None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    def _related_for_path(self, conn: sqlite3.Connection, path: str, limit: int = 4, *, resolver=None, visible=None) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
         limit = max(0, min(int(limit), 10))
         if not limit or not self._is_allowed_rel(path):
             return [], []
@@ -1582,6 +2146,8 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             "WHERE source_path = ? ORDER BY rowid LIMIT 256", (path,)
         ):
             row = resolve(path, target)
+            if row == (None, None):
+                continue
             edge = row[0] if row else target
             if edge in seen:
                 continue
@@ -1599,7 +2165,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             "WHERE l.target_slug = ? AND l.source_path != ? "
             "ORDER BY l.source_path, l.rowid LIMIT 256", (_note_slug_from_path(path), path)
         ):
-            if source_path in seen or not self._is_allowed_rel(source_path):
+            if source_path in seen or not self._is_allowed_rel(source_path) or (visible and not visible(source_path)):
                 continue
             row = resolve(source_path, target)
             if not row or row[0] != path:
@@ -1637,12 +2203,13 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             if weight == 0.0:
                 return base
             mult = 1.0
-            stamp = str(r[8] or r[9] or "")[:10]
+            generated = self._is_generated_rel(str(r[0]))
+            stamp = str((r[9] if generated else r[8] or r[9]) or "")[:10]
             if re.fullmatch(r"\d{4}-\d{2}-\d{2}", stamp):
                 age = max(0.0, (datetime.now() - datetime.strptime(stamp, "%Y-%m-%d")).days)
                 mult += weight * (0.5 ** (age / 30.0))
             tags = {t.lower() for t in _json_list(r[5])}
-            if "current-state" in tags or PurePosixPath(str(r[0])).stem.endswith("-current-state"):
+            if not generated and ("current-state" in tags or PurePosixPath(str(r[0])).stem.endswith("-current-state")):
                 mult += weight
             status = str(r[6] or "").lower()
             fm = _frontmatter(r[10] or "") if r[10] else {}
@@ -1653,7 +2220,80 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         except Exception:
             return base
 
-    def _search(self, query: str, limit: int = 8, path_prefix: str = "") -> list[dict[str, Any]]:
+    def _row_truth(self, row: Any) -> dict[str, str]:
+        if len(row) >= 11 + len(_TRUTH_COLUMNS) and row[11] is not None:
+            return dict(zip(_TRUTH_COLUMNS, row[11:]))
+        return _note_truth(row[0], _frontmatter(row[10] or ""), generated=self._is_generated_rel(row[0]))
+
+    def _hub_in_scope(self, row: Any, truth: dict[str, str], query: str) -> bool:
+        if truth["doc_type"] != "hub" or truth["state"] != "current":
+            return False
+        stem = PurePosixPath(row[0]).stem
+        candidates = [truth["system"], stem.removesuffix("-current-state"), *_json_list(row[4])[:8]]
+
+        def terms(value):
+            return set(re.findall(r"[a-z0-9]{2,}", str(value).lower())) - {"the", "and", "hub", "system", "current", "state"}
+
+        tokens = terms(query)
+        return any(key and key <= tokens for key in map(terms, candidates))
+
+    def _ranking_key(self, row: Any, query: str) -> tuple[int, float, str]:
+        if self._config.get("ranking_mode") == "legacy":
+            return 0, self._rank_score(row), row[0]
+        truth = self._row_truth(row)
+        base = float(row[3] or 0)
+        try:
+            weight = max(0.0, min(float(self._config.get("recency_weight", 1.0)), 2.0))
+        except (TypeError, ValueError):
+            return 0, base, row[0]
+        if not weight:
+            return 0, base, row[0]
+        scoped = self._hub_in_scope(row, truth, query)
+        kind = truth["doc_type"]
+        stamp = truth["valid_as_of"] if kind != "generated" and (kind != "hub" or scoped) else ""
+        today = date.today()
+        date_text = stamp if stamp and stamp <= today.isoformat() else _iso_date(row[9])
+        age = max(0, (today - date.fromisoformat(date_text)).days) if date_text else None
+        multiplier = 1 + (weight * 0.5 ** (age / 30) if age is not None else 0)
+        if truth["state"] in {"superseded", "rejected"}:
+            multiplier *= 0.35
+        elif truth["state"] == "historical":
+            multiplier *= 0.75
+        # Scoped verified hubs beat scoped unverified hubs; unrelated hubs do not pin.
+        tier = (-2 if _freshness(truth)[0] == "current" else -1) if scoped else 0
+        return tier, base * multiplier, row[0]
+
+    def _assert_disk_search_policy_unchanged(self) -> None:
+        if not self._config_from_disk:
+            return
+        try:
+            disk = self._load_config(self._hermes_home)
+        except ConfigPolicyError as exc:
+            raise RuntimeError(f"Vault policy is invalid; search refused: {exc}") from None
+        if disk.get("vault_path") != self._config.get("vault_path"):
+            raise RuntimeError("Configured vault changed; reinitialize the profile before searching")
+        if not disk.get("vault_path"):
+            default_vault = _default_vault_path(self._hermes_home)
+            if default_vault is None or self._vault is None or str(default_vault) != str(self._vault):
+                raise RuntimeError("Configured vault changed; reinitialize the profile before searching")
+        probe = ObsidianVaultMemoryProvider()
+        probe._hermes_home = self._hermes_home
+        probe._profile = self._profile
+        probe._config = disk
+        probe._config_from_disk = True
+        current = self._policy_payload()
+        latest = probe._policy_payload()
+        for key in ("allow_paths", "deny_paths", "private_paths", "private_access", "generated_paths",
+                    "read_only", "legal_hold_path", "legal_hold_fallback_paths"):
+            if current[key] != latest[key]:
+                raise RuntimeError("Vault lane policy changed; reinitialize the profile before searching")
+        if (disk.get("private_autocontext_profiles") != self._config.get("private_autocontext_profiles")
+                or disk.get("private_intent_terms") != self._config.get("private_intent_terms")):
+            raise RuntimeError("Vault lane policy changed; reinitialize the profile before searching")
+
+    def _search(self, query: str, limit: int = 8, path_prefix: str = "", *, public_context: bool = False) -> list[dict[str, Any]]:
+        self._assert_disk_search_policy_unchanged()
+        vault_root = self._expected_index_root()
         if not self._ensure_index():
             raise RuntimeError("Vault index is warming or its last rebuild failed; retry shortly. The search request remained bounded.")
         limit = max(1, min(int(limit or 8), 20))
@@ -1662,12 +2302,32 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             return []
         conn = self._conn(readonly=True)
         try:
+            # A concurrent refresh may have replaced the file after _ensure_index.
+            if not self._index_matches_root(conn, vault_root):
+                raise RuntimeError("Vault index does not belong to the configured vault; retry shortly")
+            current = self._truth_is_current(conn)
+            cache: dict[str, bool] = {}
+            private_access = self._private_access() and not public_context
+
+            def visible(path: str) -> bool:
+                if path not in cache:
+                    allowed = self._is_allowed_rel(path)
+                    if allowed and public_context:
+                        allowed = not any(_matches_prefix(path, p) for p in self._private_prefixes())
+                    if allowed and self._is_generated_rel(path):
+                        row = conn.execute("SELECT generated_privacy FROM note_truth WHERE path = ?", (path,)).fetchone() if current else None
+                        allowed = bool(row and (row[0] == "public" or (row[0] == "personal" and private_access)))
+                    cache[path] = allowed
+                return cache[path]
+
+            extra = ", " + ", ".join(f"t.{col}" for col in _TRUTH_COLUMNS) if current else ""
+            join = "LEFT JOIN note_truth t ON t.path = f.path " if current else ""
             sql = (
                 "SELECT f.path, f.title, snippet(vault_fts, 4, '[', ']', '…', 14), "
                 "bm25(vault_fts, 0.0, 5.0, 3.0, 2.0, 1.0) AS score, "
                 "m.aliases_json, m.tags_json, m.status, m.source, m.updated, m.created, "
-                "substr(f.content, 1, 16384) "
-                "FROM vault_fts f LEFT JOIN note_meta m ON m.path = f.path "
+                f"substr(f.content, 1, 16384){extra} "
+                f"FROM vault_fts f LEFT JOIN note_meta m ON m.path = f.path {join}"
                 "WHERE vault_fts MATCH ?"
             )
             params: list[Any] = [fts]
@@ -1677,7 +2337,11 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                 params.extend([len(path_prefix), path_prefix])
             candidate_cap = min(200, max(40, limit * 10))
             rows = conn.execute(sql + " ORDER BY score, f.path LIMIT ?", [*params, candidate_cap]).fetchall()
-            rows = [r for r in rows if self._is_allowed_rel(r[0])]
+            if current and self._config.get("ranking_mode") != "legacy":
+                seen_paths = {r[0] for r in rows}
+                hubs = conn.execute(sql + " AND t.doc_type = 'hub' ORDER BY score, f.path LIMIT 64", params)
+                rows.extend(r for r in hubs if r[0] not in seen_paths and self._hub_in_scope(r, self._row_truth(r), query))
+            rows = [r for r in rows if visible(r[0])]
             matching = {r[0]: r for r in rows}
             selected = {}
             keep_history = "_drafts" in path_prefix.split("/")
@@ -1688,7 +2352,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                     parts = target.split("/")
                     if (target.endswith(".md") and all(p not in {"", ".", "..", "_drafts"} for p in parts)
                             and "\\" not in target and "\x00" not in target
-                            and self._is_allowed_rel(target) and target.startswith(path_prefix)):
+                            and visible(target) and target.startswith(path_prefix)):
                         if target not in matching:
                             matching[target] = conn.execute(
                                 sql + " AND f.path = ? LIMIT 1", [*params, target]
@@ -1703,13 +2367,15 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                             else:
                                 continue
                 selected[r[0]] = r
-            rows = sorted(selected.values(), key=lambda r: (self._rank_score(r), r[0]))[:limit]
+            rows = sorted(selected.values(), key=lambda r: self._ranking_key(r, query))[:limit]
             related_setting = self._config.get("max_related_notes")
             related_limit = max(0, min(int(4 if related_setting is None else related_setting), 10))
-            resolver = self._indexed_link_resolver(conn)
+            resolver = self._indexed_link_resolver(conn, visible=visible)
             results: list[dict[str, Any]] = []
             for r in rows:
-                links, backlinks = self._related_for_path(conn, r[0], related_limit, resolver=resolver)
+                links, backlinks = self._related_for_path(conn, r[0], related_limit, resolver=resolver, visible=visible)
+                truth = self._row_truth(r)
+                freshness, label = _freshness(truth)
                 results.append({
                     "path": r[0],
                     "title": r[1],
@@ -1722,6 +2388,10 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                         "source": r[7] or "",
                         "updated": r[8] or "",
                         "created": r[9] or "",
+                        **truth,
+                        "type": truth["doc_type"],
+                        "freshness": freshness,
+                        "freshness_label": label,
                     },
                     "links": links,
                     "backlinks": backlinks,
@@ -1738,13 +2408,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             if self._private_autocontext(query):
                 results = self._search(query, limit=limit)
             else:
-                # Auto-context on non-private topics never surfaces private-lane
-                # notes, even for granted profiles; over-fetch so the count holds.
-                private = tuple(_policy_key(p) for p in self._private_prefixes())
-                results = [
-                    r for r in self._search(query, limit=limit * 2)
-                    if not (private and _policy_key(str(r.get("path", ""))).startswith(private))
-                ][:limit]
+                results = self._search(query, limit=limit, public_context=True)
             if not results:
                 return ""
             lines = [
@@ -1757,6 +2421,8 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                     label += f" — {r['title']}"
                 meta = r.get("metadata") or {}
                 bits = []
+                if meta.get("freshness_label"):
+                    bits.append(meta["freshness_label"])
                 if meta.get("status"):
                     bits.append(f"status={meta['status']}")
                 if meta.get("updated"):
@@ -1788,6 +2454,8 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
     # ----- tools -------------------------------------------------------
 
     def get_tool_schemas(self) -> List[Dict[str, Any]]:
+        if self._is_read_only():
+            return [SEARCH_SCHEMA, READ_SCHEMA]
         capture = json.loads(json.dumps(CAPTURE_SCHEMA))
         capture["parameters"]["properties"]["category"]["enum"] = sorted(self._category_paths())
         return [SEARCH_SCHEMA, READ_SCHEMA, capture]
@@ -1804,6 +2472,11 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                 rel, text, truncated = self._read_text_bounded(str(args["path"]), max_chars)
                 return json.dumps({"path": rel, "content": text, "truncated": truncated})
             if tool_name == "obsidian_vault_capture":
+                self._assert_writable()
+                mode = str(self._config.get("capture_gate") or "shadow").strip().lower()
+                if self._vault and mode in {"shadow", "enforce"} and args.get("force_vault") is not True:
+                    if self._capture_bounded(args, validate_only=True).get("ok") is not True:
+                        raise ValueError("Capture authorization could not be confirmed")
                 held = self._capture_gate(args)
                 if held is not None:
                     return json.dumps(held)
@@ -1868,6 +2541,45 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         root = roots.get(category) or roots["other"]
         return f"{root.strip('/')}/{slug}.md"
 
+    def _refuse_capture_path(self, rel: str) -> None:
+        if self._is_generated_rel(rel):
+            raise ValueError("Generated vault lanes are read-only for capture")
+        if self._legal_hold_blocks(rel):
+            raise ValueError("Capture refused by legal hold policy")
+
+    def _validate_capture_connectors(self, args: dict[str, Any]) -> None:
+        """Worker only. Check even connectors ignored by a capture branch."""
+        self._assert_writable()
+        assert self._vault is not None
+        rel = self._capture_candidate(args)[1]
+        supplied = [args.get("target_path"), args.get("related_hub"), args.get("supersedes"), *args.get("related", [])]
+        self._refuse_capture_path("log.md")
+        destinations = [rel, (PurePosixPath(rel).parent / "_drafts").as_posix()]
+        if args.get("kind") == "hub-update" and _safe_rel(rel):
+            draft_rel = self._hub_draft_rel(rel, self._capture_operation_id(args))
+            self._assert_hub_update_lanes(rel, draft_rel)
+            destinations.append(draft_rel)
+        for value in supplied:
+            if value:
+                connector = value.strip("/")
+                destinations.append(connector)
+                if not connector.endswith(".md"):
+                    destinations.append(connector + ".md")
+        for candidate in destinations:
+            self._refuse_capture_path(candidate)
+            if not _safe_rel(candidate):
+                raise ValueError("capture path must be a safe vault-relative path")
+            cursor = self._vault
+            for component in PurePosixPath(candidate).parts:
+                cursor = cursor / component
+                try:
+                    if stat.S_ISLNK(cursor.lstat().st_mode):
+                        raise ValueError("Capture paths cannot traverse symlinks")
+                except FileNotFoundError:
+                    break  # no dot segments can backtrack over an unchecked alias
+                except OSError as exc:
+                    raise ValueError("Capture path could not be verified") from exc
+
     def _capture_rel_parts(self, rel: str) -> tuple[str, ...]:
         candidate = PurePosixPath(str(rel).strip("/"))
         parts = candidate.parts
@@ -1898,16 +2610,20 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             raise
 
     def _secure_read_rel(self, rel: str) -> str:
+        return self._secure_read_bytes_rel(rel).decode("utf-8", errors="ignore").replace("\r\n", "\n").replace("\r", "\n")
+
+    def _secure_read_bytes_rel(self, rel: str) -> bytes:
         parent_fd, name = self._open_capture_parent(rel, create=False)
         try:
-            fd = os.open(name, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
-            with os.fdopen(fd, "r", encoding="utf-8", errors="ignore") as source:
+            fd = os.open(name, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0), dir_fd=parent_fd)
+            with os.fdopen(fd, "rb") as source:
                 info = os.fstat(source.fileno())
                 if not stat.S_ISREG(info.st_mode):
                     raise ValueError("capture source is not a regular file")
-                if info.st_size > _MAX_CAPTURE_SOURCE_BYTES:
+                data = source.read(_MAX_CAPTURE_SOURCE_BYTES + 1)
+                if len(data) > _MAX_CAPTURE_SOURCE_BYTES:
                     raise ValueError(f"capture source exceeds {_MAX_CAPTURE_SOURCE_BYTES} bytes")
-                return source.read()
+                return data
         finally:
             os.close(parent_fd)
 
@@ -1984,6 +2700,9 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         """
         if not expect_absent:
             raise ValueError("capture source replacement is prohibited")
+        self._refuse_capture_path(rel)
+        if not self._is_allowed_rel(rel):
+            raise ValueError("Draft or destination is outside this profile's allowed vault lanes")
         parent_fd, name = self._open_capture_parent(rel, create=True)
         temp_name = f".{name}.tmp.{os.getpid()}.{time.time_ns()}"
         temp_created = False
@@ -2038,6 +2757,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
     def _append_log(self, rel: str, note: str) -> None:
         if not self._vault:
             return
+        self._refuse_capture_path("log.md")
         line = f"{_now()} [hermes] {note} {rel}\n".encode("utf-8")
         parent_fd, name = self._open_capture_parent("log.md", create=True)
         log_fd = -1
@@ -2122,7 +2842,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         return warnings
 
     def _has_draft_component(self, rel: str) -> bool:
-        return "_drafts" in Path(rel.strip("/")).parts
+        return "_drafts" in PurePosixPath(_policy_key(rel.strip("/"))).parts
 
     def _trusted_promotion_allowed(self, rel: str) -> bool:
         return any(rel.startswith(root) for root in self._trusted_promotion_prefixes())
@@ -2135,6 +2855,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             rel += ".md"
         path = self._resolve_vault_path(rel)
         rel = self._rel(path)
+        self._refuse_capture_path(rel)
         if self._has_draft_component(rel):
             raise ValueError(f"{label} cannot contain _drafts: {rel}")
         if not rel.startswith(self._wiki_root()):
@@ -2263,6 +2984,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         category: str,
         target_rel: str,
         operation_id: str,
+        truth: Optional[dict[str, str]] = None,
     ) -> str:
         applied_at = _now()
         return self._new_note_body(
@@ -2276,19 +2998,54 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                 "applied-to": target_rel,
                 "applied-by": "hermes",
                 "applied-at": applied_at,
+                **(truth or {}),
             },
             category=category,
         )
 
-    def _capture_target(self, args: dict[str, Any]) -> tuple[str, str]:
-        """Use the same effective routing for retirement checks and capture."""
+    def _capture_candidate(self, args: dict[str, Any]) -> tuple[str, str]:
         content = str(args["content"])
         title = str(args.get("title") or content.splitlines()[0][:80] or "Vault Capture")
+        kind = args.get("kind")
+        target = str(args.get("target_path") or "")
+        if kind == "hub-update":
+            hub = str(args.get("related_hub") or "").strip("/")
+            if target and hub and target.strip("/").removesuffix(".md") != hub.removesuffix(".md"):
+                raise ValueError("target_path and related_hub must name the same hub")
+            rel = (target or hub).strip("/")
+            return title, rel if rel.endswith(".md") else rel + ".md"
         slug = _slugify(str(args.get("slug") or title))
-        rel = self._route(str(args["category"]), slug, str(args.get("target_path") or ""))
+        if kind in _DATED_KINDS and not target and not re.match(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-", slug):
+            slug = f"{date.today().isoformat()}-{slug}"
+        rel = self._route(str(args["category"]), slug, target)
         if not rel.endswith(".md"):
             rel += ".md"
-        return title, self._rel(self._resolve_vault_path(rel))
+        if kind:
+            basename = PurePosixPath(rel).stem
+            stem = re.sub(r"[^a-z0-9]+", "-", basename.casefold()).strip("-")
+            for suffix in ("-current-state", "-history"):
+                if stem.endswith(suffix):
+                    stem = stem[:-len(suffix)]
+                    break
+            state_words = sorted(set(stem.split("-")) & _BANNED_STATE_WORDS)
+            if re.search(r"(?:^|-)rolled-back(?:-|$)", stem):
+                state_words.append("rolled-back")
+            if state_words:
+                raise ValueError("v2 filename contains banned state word(s): " + ", ".join(state_words))
+            if kind in _DATED_KINDS:
+                if not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}-.+", basename):
+                    raise ValueError("record, decision and incident filenames must begin with YYYY-MM-DD-")
+                _calendar_date(basename[:10], "filename date")
+            if kind == "incident" and not _matches_prefix(rel, self._category_paths()["incident"]):
+                raise ValueError("incident target must be in its configured category lane")
+        return title, rel
+
+    def _capture_target(self, args: dict[str, Any]) -> tuple[str, str]:
+        """Share target selection between retirement checks and capture."""
+        title, candidate = self._capture_candidate(args)
+        rel = self._rel(self._resolve_vault_path(candidate))
+        self._refuse_capture_path(rel)
+        return title, rel
 
     def _load_capture_retirements(self) -> dict[str, str]:
         """Read the owner-managed v1 retirement map only inside the capture worker."""
@@ -2388,7 +3145,9 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         operation_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Worker-only capture implementation with idempotent local receipts."""
+        self._assert_writable()
         args = self._normalize_capture_args(args)
+        self._validate_capture_connectors(args)
         self._guard_capture_retirement(args)
         operation_id = operation_id or self._capture_operation_id(args)
         receipt = self._load_capture_receipt(operation_id)
@@ -2425,6 +3184,9 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         for candidate in sorted(draft_dir.glob(f"{Path(target_rel).stem}*.md")):
             try:
                 candidate_rel = self._rel(candidate)
+                self._refuse_capture_path(candidate_rel)
+                if not self._is_allowed_rel(candidate_rel):
+                    continue
                 text = self._secure_read_rel(candidate_rel)
             except (OSError, ValueError):
                 continue
@@ -2435,6 +3197,88 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             ):
                 return candidate_rel, text
         return None
+
+    @staticmethod
+    def _hub_draft_rel(rel: str, operation_id: str) -> str:
+        hub = PurePosixPath(rel)
+        return (hub.parent / "_drafts" / f"{hub.stem}-hub-update-{operation_id}.md").as_posix()
+
+    def _assert_hub_update_lanes(self, rel: str, draft_rel: str) -> None:
+        if self._has_draft_component(rel) or not rel.startswith(self._wiki_root()):
+            raise ValueError("hub-update requires a published hub in the active wiki")
+        draft_dir = PurePosixPath(draft_rel).parent.as_posix()
+        writable = self._direct_write_prefixes() + self._trusted_promotion_prefixes()
+        for candidate in (rel, draft_dir, draft_rel):
+            if any(_matches_prefix(candidate, p) for p in self._private_prefixes()):
+                raise ValueError("hub-update cannot write private vault lanes; private access is read-only")
+            self._refuse_capture_path(candidate)
+            if any(_matches_prefix(candidate, p) for p in self._deny_prefixes()):
+                raise ValueError("hub-update cannot use denied vault lanes")
+            # _is_allowed_rel is file-oriented; a directory may also be the
+            # exact root of an allow prefix ending in a slash.
+            allowed = self._is_allowed_rel(candidate) or (
+                candidate == draft_dir and any(
+                    p.endswith("/") and _policy_key(candidate) == _policy_key(p.rstrip("/"))
+                    for p in self._allow_prefixes()
+                )
+            )
+            if not allowed:
+                raise ValueError("hub-update is outside this profile's allowed vault lanes")
+            if not any(candidate == p.rstrip("/") or candidate.startswith(p) for p in writable):
+                raise ValueError("hub-update is outside this profile's writable capture lanes")
+
+    def _capture_hub_update(self, args: dict[str, Any], operation_id: str) -> dict[str, Any]:
+        _, rel = self._capture_target(args)
+        draft_rel = self._hub_draft_rel(rel, operation_id)
+        self._assert_hub_update_lanes(rel, draft_rel)
+        try:
+            base = self._secure_read_bytes_rel(rel)
+        except FileNotFoundError:
+            raise ValueError("hub-update requires an existing published hub") from None
+        hub_text = base.decode("utf-8").replace("\r\n", "\n").replace("\r", "\n")
+        fm = _frontmatter(hub_text)
+        truth = _note_truth(rel, fm)
+        if (fm.get("status") != "published" or truth["doc_type"] != "hub"
+                or truth["state"] != "current"):
+            raise ValueError("hub-update requires an existing published current hub")
+        if args.get("valid_as_of"):
+            ref_labels = _markdown_ref_labels(hub_text) | _markdown_ref_labels(args.get("content") or "")
+            _normalize_hub_patch(args["hub_patch"], verified=True, ref_labels=ref_labels)
+        base_digest = hashlib.sha256(base).hexdigest()
+        hub = PurePosixPath(rel)
+        patch_json = json.dumps(args["hub_patch"], ensure_ascii=False, indent=2, sort_keys=True)
+        body = ("Manual merge only. Verify the target still matches `base-sha256` before applying.\n\n"
+                f"## Structured patch\n\n```json\n{patch_json}\n```\n\n"
+                f"## Rationale\n\n{args['content']}\n\n"
+                f"<!-- hermes-capture:{operation_id} -->")
+        extra = {
+            "draft-kind": "hub-update", "intended-promotion-path": json.dumps(rel, ensure_ascii=False),
+            "base-sha256": base_digest, "hermes-capture-id": operation_id,
+        }
+        if verified := args.get("valid_as_of"):
+            extra["valid-as-of"] = verified
+            extra["review-by"] = (date.fromisoformat(verified) + timedelta(days=args.get("review_window_days", 30))).isoformat()
+        result: dict[str, Any] = {"status": "drafted", "draft_kind": "hub-update", "draft_path": draft_rel,
+                  "target_path": rel, "base_sha256": base_digest}
+        try:
+            draft = self._secure_read_rel(draft_rel)
+        except FileNotFoundError:
+            draft = self._new_note_body(f"Hub update draft: {hub.stem}", body, args.get("source") or "hermes",
+                                        "draft", extra, category=args["category"])
+            self._atomic_write(draft_rel, draft, expect_absent=True)
+        else:
+            draft_fm = _frontmatter(draft)
+            if draft_fm.get("base-sha256") != base_digest:
+                raise ValueError("Hub changed since this proposal; review and rebase the draft manually")
+            if (draft_fm.get("status") != "draft" or draft_fm.get("draft-kind") != "hub-update"
+                    or draft_fm.get("intended-promotion-path") != rel
+                    or draft_fm.get("hermes-capture-id") != operation_id or body not in draft):
+                raise ValueError("Hub update draft path is occupied by a different proposal")
+            result.update(deduplicated=True, recovered=True)
+        warnings = self._capture_log_warnings([(draft_rel, "proposed hash-bound hub update at")], operation_id)
+        if warnings:
+            result["warnings"] = warnings
+        return self._with_capture_proofs(result, {draft_rel: draft})
 
     def _capture_impl(self, args: dict[str, Any], operation_id: str) -> dict[str, Any]:
         if not self._vault:
@@ -2449,7 +3293,10 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
         source = str(args.get("source") or "hermes")
         self._capture_system_id = str(args.get("system_id") or "")
         category = str(args["category"])
+        if args.get("kind") == "hub-update":
+            return self._capture_hub_update(args, operation_id)
         title, rel = self._capture_target(args)
+        truth = _capture_truth_fields(args)
         if self._has_draft_component(rel):
             raise ValueError(f"target_path cannot contain _drafts: {rel}")
         if not (self._is_direct_write(rel) or self._trusted_promotion_allowed(rel)):
@@ -2472,6 +3319,9 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             if marked_payload in existing and (marker in existing or fm.get("hermes-capture-id") == operation_id):
                 if fm.get("promoted-from"):
                     draft_rel = fm["promoted-from"]
+                    self._refuse_capture_path(draft_rel)
+                    if not self._is_allowed_rel(draft_rel):
+                        raise ValueError("Applied draft is outside this profile's allowed vault lanes")
                     try:
                         draft_text = self._secure_read_rel(draft_rel)
                     except FileNotFoundError:
@@ -2482,6 +3332,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                             category=category,
                             target_rel=rel,
                             operation_id=operation_id,
+                            truth=truth,
                         )
                         self._atomic_write(draft_rel, draft_text, expect_absent=True)
                     draft_fm = _frontmatter(draft_text)
@@ -2544,7 +3395,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                 f"Intended target: `{rel}`\n\n## Proposed append\n{marked_payload}\n",
                 source,
                 "draft",
-                {"intended-promotion-path": rel, "hermes-capture-id": operation_id},
+                {"intended-promotion-path": rel, "hermes-capture-id": operation_id, **truth},
                 category=category,
             )
             self._atomic_write(draft_rel, draft, expect_absent=True)
@@ -2568,7 +3419,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                 marked_payload,
                 source,
                 "published",
-                {"hermes-capture-id": operation_id},
+                {"hermes-capture-id": operation_id, **truth},
                 category=category,
             )
             self._atomic_write(rel, body, expect_absent=True)
@@ -2599,6 +3450,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
             category=category,
             target_rel=rel,
             operation_id=operation_id,
+            truth=truth,
         )
         final = self._new_note_body(
             title,
@@ -2609,6 +3461,7 @@ class ObsidianVaultMemoryProvider(MemoryProvider):
                 "promoted-from": draft_rel,
                 "promoted-by": "hermes",
                 "hermes-capture-id": operation_id,
+                **truth,
             },
             category=category,
             related_paths=related_paths,

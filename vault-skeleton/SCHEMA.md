@@ -23,7 +23,8 @@ tags: [workflow, current-state]
 ```
 
 - `author` — most recent writer. `source` — content origin; preserve it on edits.
-- `created` / `updated` — ISO-8601 with offset. `updated` drives recency ranking.
+- `created` / `updated` — ISO-8601 with offset. `updated` is editorial history;
+  default ranking uses `valid-as-of` or `created`, not `updated`.
 - `status`
   - `published` — canonical and locked; agents propose via `_drafts/`.
   - `applied` — a retained draft whose content was promoted to `applied-to:`.
@@ -41,6 +42,16 @@ tags: [workflow, current-state]
 | `intended-promotion-path` | On drafts: where the change should land |
 | `hermes-capture-id` | Idempotency id of the capture that wrote the note |
 | `system` | Optional system inventory id the note belongs to |
+| `type` | `hub`, `record`, `decision`, `incident`, `research`, or `howto` |
+| `state` | Evidence disposition: `current`, `historical`, `superseded`, or `rejected`; separate from publishing `status` |
+| `valid-as-of` | Date evidence was verified (`YYYY-MM-DD`), not the date the file was edited |
+| `review-by` | Next review date for current evidence (`YYYY-MM-DD`); passing it makes the evidence stale |
+| `supersedes` / `episode-id` | Prior note pointer / optional incident identifier |
+| `draft-kind` / `base-sha256` | A `hub-update` proposal and the digest of its intended target's original bytes |
+
+A hub with no usable `valid-as-of` has **unknown** freshness. A dated hub past
+`review-by` is **stale**. A historical, superseded, or generated note is not
+proof of what is true now.
 
 ## File naming
 

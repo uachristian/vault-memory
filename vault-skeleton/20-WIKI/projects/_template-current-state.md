@@ -4,38 +4,33 @@ created: 2026-01-01T00:00:00+00:00
 updated: 2026-01-01T00:00:00+00:00
 source: owner
 status: draft
+type: hub
+state: current
+valid-as-of: null
+review-by: null
 tags: [projects, current-state]
 aliases: []
 ---
 
 # <Project> — Current State
 
-> Living hub. Replace this file's content as reality changes; do not append a
-> diary. Older detail moves to dated notes linked under History. Search ranks
-> this hub above older notes because of the `current-state` tag.
+> Replace this template with verified status before publishing. Set
+> `valid-as-of` to the actual evidence date and `review-by` to the next review
+> date (both YYYY-MM-DD); leave them unset when unknown. Keep historical detail
+> in dated notes, not in the hub.
 
 ## Status
 
-- **State:** planning | active | blocked | done | retired
-- **As of:** 2026-01-01
-- **Owner:** <name or role>
+- <verified fact about what exists and where; link to evidence>
 
-## What exists now
+## Open items
 
-- <durable fact about what is built/running and where>
+- <next concrete step> — owner: <role>; expires: <YYYY-MM-DD if applicable>
+
+## Recent changes
+
+- <YYYY-MM-DD> — <short description>; [[20-WIKI/projects/<dated-note>|Evidence]]
 
 ## Decisions
 
-- 2026-01-01 — <decision> because <reason>.
-
-## Done
-
-- 2026-01-01 — <milestone completed; link to evidence>
-
-## Open / next
-
-- <next concrete step>
-
-## History
-
-- [[20-WIKI/projects/<older-note>|Older note]] (superseded)
+- <YYYY-MM-DD> — <decision and rationale>; link to the dated decision.

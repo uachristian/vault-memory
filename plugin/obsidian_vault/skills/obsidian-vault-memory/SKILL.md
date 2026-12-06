@@ -10,18 +10,20 @@ troubleshooting the `obsidian_vault` memory provider.
 
 ## Tools
 
-- `obsidian_vault_search` — ranked search (BM25 + recency + current-state boost,
-  superseded/archived demoted) with links/backlinks and metadata.
-- `obsidian_vault_read` — read one allowed note returned by search.
-- `obsidian_vault_capture` — capture a durable fact into the right lane.
+- `obsidian_vault_search` — ranked search (`ranking_mode: v1` uses `valid-as-of` / `created` evidence dates, boosts living `hub` notes, demotes `historical` records and `superseded`/`archived` notes, and surfaces freshness labels: `current`, `freshness UNKNOWN`, `STALE`, `historical`, `generated`).
+- `obsidian_vault_read` — read one allowed note returned by search (including pending unmerged update drafts when present).
+- `obsidian_vault_capture` — capture a durable fact into the right lane (omitted and refused when the profile is in fail-closed `read_only` mode).
 
 ## When to search
 
 Before answering anything the vault likely documents: how a workflow or system
 works, a past decision, a project's status, or "where did we leave off".
 Prefer the project's `*-current-state.md` hub when one exists; it outranks
-older notes by design. Treat `status`/`updated` as document lifecycle evidence,
-not proof that live work is done — verify live systems separately.
+older dated records by design. Check the freshness label: a hub with no
+`valid-as-of` date is **freshness UNKNOWN** (re-verify live before stating as
+current), and one past `review-by` is **STALE**. Historical dated records
+never override a current-state hub, and document status is never proof of live
+operational completion — verify live systems separately.
 
 ## When to capture (durable facts only)
 
@@ -30,21 +32,25 @@ correction, workflow/SOP change, system gotcha, root cause, or standing
 vendor/customer preference. Do **not** capture balances, totals, quotes, ETAs,
 or today's status — the system of record keeps those.
 
-1. Search first. If a canonical note exists, capture still creates a draft
-   proposal next to it; never try to edit published notes.
-2. For a new wiki note pass `related_hub` (an existing published hub path).
+1. Search first. Existing notes are never overwritten directly; capture writes
+   an immutable draft proposal under `_drafts/`.
+2. Use Capture v2 `kind` when applicable:
+   - `hub-update`: pass structured `hub_patch` (`replace_status`, `add_status`, `add_open_items`, `close_open_items`, `add_recent_changes`, `add_decisions`) to write a hash-bound draft (`base-sha256`) next to the published hub. Pass `valid_as_of` only when live status facts were verified (forbidden on link-only or open-items-only patches).
+   - `record` / `decision` / `incident`: creates date-first `YYYY-MM-DD-` notes (incidents accept an optional `episode_id`).
+   - `research` / `howto`: creates timeless topic notes.
+   - Avoid state words (`pending`, `done`, `live`, `installed`, `approved`) in new filenames.
+3. For a new wiki note pass `related_hub` (an existing published hub path).
    If no defensible hub exists, use `category: inbox`.
-3. Pass `system_id` when the fact belongs to a known system.
-4. `force_vault: true` only for a durable rule the gate held by mistake.
-5. Mention each capture in your reply: `Captured: <summary> -> <path>`.
-
-When work finishes, record the done-state in the project's current-state hub
-(via a capture/draft), so later recall finds "done", not stale "remaining work".
+4. Pass `system_id` when the fact belongs to a known system.
+5. `force_vault: true` only for a durable rule the gate held by mistake.
+6. Mention each capture in your reply: `Captured: <summary> -> <path>`.
 
 ## Guardrails
 
 - Never put secrets, tokens, passwords or credentials in captures (rejected).
-- Private lanes are sealed unless the profile is listed in `private_profiles`.
+- Private lanes (`private/` by default) are sealed unless the profile is listed in `private_profiles`.
+- `00-SYSTEM/generated/` is strictly read-only and never a capture target; generated pages referencing private lanes stay hidden from non-private profiles.
+- Specialist profiles configured with `read_only: true` (or outside `writable_profiles`) cannot invoke capture at any layer.
 - User style/preferences belong in built-in memory, not the vault.
 - Markdown is canonical; the SQLite index can always be rebuilt.
 

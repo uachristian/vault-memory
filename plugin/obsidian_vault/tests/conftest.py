@@ -6,6 +6,14 @@ import json
 import sys
 import types
 
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def isolated_profile_home(tmp_path, monkeypatch):
+    """Keep real worker subprocesses inside an isolated profile."""
+    monkeypatch.setenv("HERMES_HOME", str(tmp_path / "hermes-home"))
+
 
 agent_module = types.ModuleType("agent")
 memory_provider_module = types.ModuleType("agent.memory_provider")
